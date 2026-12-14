@@ -170,7 +170,11 @@ pub fn decrypt<R: BufRead + Seek, W: Write>(
                     "this file is encrypted to keys, not to a passphrase; use --identity".into(),
                 ));
             }
-            let id = age::scrypt::Identity::new(p.clone());
+            // age's own limit is guessed from a timing test (target + 4); on a slow
+            // or busy machine that refused CryptLift's own 2^18 files. Use the same
+            // fixed ceiling as Go age and as `--work-factor` instead.
+            let mut id = age::scrypt::Identity::new(p.clone());
+            id.set_max_work_factor(MAX_WORK_FACTOR);
             d.decrypt(iter::once(&id as &dyn age::Identity))
                 .map_err(key_error)?
         }
@@ -252,10 +256,9 @@ fn key_error(e: DecryptError) -> Error {
         DecryptError::InvalidMac => Error::Decrypt(
             "the header failed its authentication check: the file was damaged or changed".into(),
         ),
-        DecryptError::ExcessiveWork { required, target } => Error::Decrypt(format!(
-            "this passphrase file asks for far more work (scrypt 2^{required}) than this machine \
-             allows (up to 2^{}); refused to avoid a very long wait or a hostile file",
-            target + 4
+        DecryptError::ExcessiveWork { required, .. } => Error::Decrypt(format!(
+            "this passphrase file asks for scrypt work 2^{required}, more than the 2^{MAX_WORK_FACTOR} \
+             CryptLift and age accept; refused to avoid a very long wait or a hostile file"
         )),
         DecryptError::Io(io) => Error::io("read the encrypted file", io),
         other => Error::Decrypt(other.to_string()),
@@ -393,6 +396,29 @@ mod tests {
             let (_, pt) = decrypt(&dk, Cursor::new(ct.clone()), Vec::new(), &never).unwrap();
             assert_eq!(pt, b"shared");
         }
+    }
+
+    #[test]
+    fn passphrase_work_limit_is_fixed_not_timed() {
+        // The limit must not depend on how fast this machine happens to be.
+        let pass = || SecretString::from("synthetic".to_owned());
+        let (_, ct) = encrypt(
+            &EncKey::Passphrase(pass(), DEFAULT_WORK_FACTOR),
+            Cursor::new(b"x".to_vec()),
+            Vec::new(),
+            &never,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&ct).into_owned();
+        let tag = format!(" {DEFAULT_WORK_FACTOR}\n");
+        assert!(text.contains(&tag));
+        let over = text.replacen(&tag, &format!(" {}\n", MAX_WORK_FACTOR + 1), 1);
+        let dk = DecKey::Passphrase(pass());
+        let e = decrypt(&dk, Cursor::new(over.into_bytes()), Vec::new(), &never).unwrap_err();
+        assert!(
+            e.to_string().contains(&format!("2^{MAX_WORK_FACTOR} ")),
+            "{e}"
+        );
     }
 
     #[test]
