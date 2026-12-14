@@ -63,12 +63,8 @@ pub fn run(now: &str) -> Result<()> {
     );
 
     let again = ops::encrypt_file(&source, &sealed, &ek, None, &never);
-    if let Err(e @ Error::Refused(_)) = again {
-        ui::row(
-            "OVERWRITE",
-            "refused",
-            &e.to_string().replace(&d.display().to_string(), "."),
-        );
+    if let Err(Error::Refused(_)) = again {
+        ui::row("OVERWRITE", "refused", "an existing file is never replaced");
     } else {
         return Err(Error::Refused(
             "demo: an existing file was not refused".into(),

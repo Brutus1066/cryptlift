@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, age: age-v1.4.0-linux-amd64.tar.gz, age_sha: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd, rage: rage-v0.13.0-x86_64-linux.tar.gz, rage_sha: b1b17f1be957953f92540527cbf1deca282a58cba780221d5762483580d4a7af }
+          - { os: windows-latest, age: age-v1.4.0-windows-amd64.zip, age_sha: 127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f, rage: rage-v0.13.0-x86_64-windows.zip, rage_sha: 61db312eafa0f8a3e15a027fb99016060da6587105c2cef8752f53979d4de42d }
+          - { os: macos-latest, age: age-v1.4.0-darwin-arm64.tar.gz, age_sha: 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876, rage: rage-v0.13.0-arm64-darwin.tar.gz, rage_sha: d2a49d2b30ad8827a0e6f0d8f6932d7bc9126462fdfb214ad7a73758be524a7a }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: The reference tools, at pinned versions and checksums
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/interop" && cd "$RUNNER_TEMP/interop"
+          curl -fsSL -o "${{ matrix.age }}" "https://github.com/FiloSottile/age/releases/download/v1.4.0/${{ matrix.age }}"
+          curl -fsSL -o "${{ matrix.rage }}" "https://github.com/str4d/rage/releases/download/v0.13.0/${{ matrix.rage }}"
+          check() { echo "$2  $1" | if command -v sha256sum > /dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; }
+          check "${{ matrix.age }}" "${{ matrix.age_sha }}"
+          check "${{ matrix.rage }}" "${{ matrix.rage_sha }}"
+          for f in "${{ matrix.age }}" "${{ matrix.rage }}"; do
+            case "$f" in *.zip) 7z x -y "$f" > /dev/null ;; *) tar xzf "$f" ;; esac
+          done
+          dir="$(pwd)"
+          [ "$RUNNER_OS" = Windows ] && dir="$(cygpath -m "$dir")"
+          echo "CRYPTLIFT_AGE_DIR=$dir/age" >> "$GITHUB_ENV"
+          echo "CRYPTLIFT_RAGE_DIR=$dir/rage" >> "$GITHUB_ENV"
+          echo "CRYPTLIFT_REQUIRE_INTEROP=1" >> "$GITHUB_ENV"
+      - name: ccrypt, for the migration tests
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y ccrypt
+          else
+            brew install ccrypt
+          fi
+          ccrypt --version | head -1
+          echo "CRYPTLIFT_REQUIRE_CCRYPT=1" >> "$GITHUB_ENV"
+      - run: cargo test --locked
+      - name: The demo
+        run: cargo run --locked -- demo
+      - name: The menu opens in a real terminal
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked
+          printf 'q\n' | script -qec ./target/debug/cryptlift /dev/null | tee menu.txt
+          grep -q 'quit' menu.txt
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.89 --profile minimal
+      - run: cargo +1.89 check --all-targets --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-audit --locked
+      # Fails on vulnerabilities; "unmaintained" notices are printed as warnings.
+      - run: cargo audit
