@@ -1,0 +1,419 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use clap::{Args, Parser, Subcommand};
+
+use cryptlift::backend::{DecKey, EncKey};
+use cryptlift::error::{Error, Result};
+use cryptlift::{inspect, keys, ops, txn, ui};
+
+#[derive(Parser)]
+#[command(
+    name = "cryptlift",
+    version,
+    about = "File encryption with post-quantum age keys or a passphrase. Never overwrites; publishes only finished, checked files.",
+    after_help = "Exit codes: 0 done, 1 error or refused, 2 could not decrypt / failed authentication, 130 cancelled.\nhttps://kindware.dev"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Encrypt one file to a new .age file
+    Encrypt {
+        file: PathBuf,
+        /// Output file (default: FILE.age). Never overwritten.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        key: EncArgs,
+        /// Identity file used to decrypt the new file again before publishing it
+        #[arg(long = "check-identity", value_name = "FILE")]
+        check_identity: Vec<PathBuf>,
+        /// Passphrase mode: scrypt work factor 18-22 (default 18, as Go age; each
+        /// step doubles time and memory: 18 = 256 MiB, 22 = 4 GiB to decrypt)
+        #[arg(long = "work-factor", value_name = "N", value_parser = clap::value_parser!(u8).range(18..=22))]
+        work_factor: Option<u8>,
+    },
+    /// Decrypt one .age file to a new file
+    Decrypt {
+        file: PathBuf,
+        /// Output file (default: FILE without .age). Never overwritten.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        key: DecArgs,
+    },
+    /// Decrypt to nowhere: prove the key works and the whole file authenticates
+    Verify {
+        file: PathBuf,
+        #[command(flatten)]
+        key: DecArgs,
+        /// Also require this SHA-256 of the decrypted content
+        #[arg(long = "expect-sha256", value_name = "HEX")]
+        expect_sha256: Option<String>,
+    },
+    /// Show what an age file's header claims (not authenticated, no key needed)
+    Inspect { file: PathBuf },
+    /// Create a post-quantum identity (ML-KEM-768 + X25519) in a new file
+    Keygen {
+        /// Identity file to create. Never overwritten.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Print the public recipient(s) of an identity file
+    Recipient { identity: PathBuf },
+    /// Show what this build and platform support
+    Doctor,
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = true)]
+struct EncArgs {
+    /// Ask for a passphrase on the terminal
+    #[arg(short, long, conflicts_with_all = ["passphrase_file", "recipient", "recipients_file"])]
+    passphrase: bool,
+    /// Read the passphrase from the first line of this file
+    #[arg(long = "passphrase-file", value_name = "FILE", conflicts_with_all = ["recipient", "recipients_file"])]
+    passphrase_file: Option<PathBuf>,
+    /// Post-quantum recipient (age1pq1...); repeatable
+    #[arg(short, long, value_name = "RECIPIENT")]
+    recipient: Vec<String>,
+    /// File of recipients, one per line; repeatable
+    #[arg(short = 'R', long = "recipients-file", value_name = "FILE")]
+    recipients_file: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct DecArgs {
+    /// Identity file; repeatable
+    #[arg(short, long, value_name = "FILE")]
+    identity: Vec<PathBuf>,
+    /// Ask for the passphrase on the terminal
+    #[arg(short, long)]
+    passphrase: bool,
+    /// Read the passphrase from the first line of this file
+    #[arg(long = "passphrase-file", value_name = "FILE")]
+    passphrase_file: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            ui::error(&e.to_string());
+            ExitCode::from(e.exit_code() as u8)
+        }
+    }
+}
+
+/// Installs the Ctrl-C handler (after any passphrase prompt) and returns the flag.
+fn cancel_flag() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = flag.clone();
+    // If a handler cannot be installed, Ctrl-C kills the process; the temporary
+    // file is then left behind and `doctor` lists it.
+    let _ = ctrlc::set_handler(move || f.store(true, Ordering::SeqCst));
+    flag
+}
+
+fn dec_key(a: &DecArgs) -> Result<DecKey> {
+    if a.passphrase {
+        return Ok(DecKey::Passphrase(keys::passphrase_from_terminal(false)?));
+    }
+    if let Some(f) = &a.passphrase_file {
+        return Ok(DecKey::Passphrase(keys::passphrase_from_file(f)?));
+    }
+    let ids = keys::load_identities(&a.identity)?;
+    for w in &ids.warnings {
+        ui::warn(w);
+    }
+    Ok(DecKey::Identities(ids.list))
+}
+
+fn key_label(k: &DecKey) -> &'static str {
+    match k {
+        DecKey::Passphrase(_) => "passphrase",
+        DecKey::Identities(_) => "identity file",
+    }
+}
+
+fn now() -> String {
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::Encrypt {
+            file,
+            output,
+            key,
+            check_identity,
+            work_factor,
+        } => {
+            let dest = output.unwrap_or_else(|| ops::default_encrypt_name(&file));
+            txn::ensure_absent(&dest)?;
+            let (ek, check, label) = if key.passphrase || key.passphrase_file.is_some() {
+                if !check_identity.is_empty() {
+                    return Err(Error::Usage(
+                        "--check-identity is for recipient mode; passphrase files are always checked".into(),
+                    ));
+                }
+                let p = match &key.passphrase_file {
+                    Some(f) => keys::passphrase_from_file(f)?,
+                    None => keys::passphrase_from_terminal(true)?,
+                };
+                let wf = work_factor.unwrap_or(cryptlift::backend::DEFAULT_WORK_FACTOR);
+                (
+                    EncKey::Passphrase(p.clone(), wf),
+                    Some(DecKey::Passphrase(p)),
+                    format!("passphrase (scrypt, work factor {wf})"),
+                )
+            } else {
+                if work_factor.is_some() {
+                    return Err(Error::Usage(
+                        "--work-factor is only for passphrase mode".into(),
+                    ));
+                }
+                let rs = keys::load_recipients(&key.recipient, &key.recipients_file)?;
+                let n = rs.len();
+                let check = if check_identity.is_empty() {
+                    None
+                } else {
+                    let ids = keys::load_identities(&check_identity)?;
+                    for w in &ids.warnings {
+                        ui::warn(w);
+                    }
+                    Some(DecKey::Identities(ids.list))
+                };
+                (
+                    EncKey::Recipients(rs),
+                    check,
+                    format!(
+                        "{n} post-quantum recipient{} (ML-KEM-768 + X25519)",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                )
+            };
+            let flag = cancel_flag();
+            let r = ops::encrypt_file(&file, &dest, &ek, check.as_ref(), &|| {
+                flag.load(Ordering::SeqCst)
+            })?;
+            ui::title("ENCRYPT", "");
+            ui::row(
+                "SOURCE",
+                &file.display().to_string(),
+                "read only, unchanged",
+            );
+            ui::row(
+                "OUTPUT",
+                &dest.display().to_string(),
+                &ui::bytes(r.ciphertext_len),
+            );
+            ui::row("KEY", &label, "");
+            ui::row(
+                "CONTENT",
+                &ui::bytes(r.plaintext.bytes),
+                &format!("sha256 {}", r.plaintext.hex()),
+            );
+            if r.self_checked {
+                ui::ok("decrypted again from disk before publishing: same bytes");
+            } else {
+                ui::ok("written and published");
+                ui::warn(
+                    "not decrypted again (no identity given). Add --check-identity, or run `cryptlift verify` as a recipient",
+                );
+            }
+            Ok(())
+        }
+        Cmd::Decrypt { file, output, key } => {
+            let dest = match output {
+                Some(o) => o,
+                None => ops::default_decrypt_name(&file)?,
+            };
+            txn::ensure_absent(&dest)?;
+            inspect::precheck(&file)?;
+            let dk = dec_key(&key)?;
+            let flag = cancel_flag();
+            let s = ops::decrypt_file(&file, &dest, &dk, &|| flag.load(Ordering::SeqCst))?;
+            ui::title("DECRYPT", "");
+            ui::row(
+                "SOURCE",
+                &file.display().to_string(),
+                "read only, unchanged",
+            );
+            ui::row("OUTPUT", &dest.display().to_string(), &ui::bytes(s.bytes));
+            ui::row("KEY", key_label(&dk), "");
+            ui::row("SHA256", &s.hex(), "");
+            ui::ok("every chunk authenticated to the end before the file was published");
+            Ok(())
+        }
+        Cmd::Verify {
+            file,
+            key,
+            expect_sha256,
+        } => {
+            let expect = expect_sha256
+                .as_deref()
+                .map(ops::parse_sha256)
+                .transpose()?;
+            let h = inspect::precheck(&file)?;
+            let dk = dec_key(&key)?;
+            let flag = cancel_flag();
+            let s = ops::verify_file(&file, &dk, &|| flag.load(Ordering::SeqCst))?;
+            ui::title("VERIFY", "");
+            ui::row("FILE", &file.display().to_string(), "read only");
+            ui::row(
+                "FORMAT",
+                "age v1",
+                if h.armored { "ASCII armor" } else { "binary" },
+            );
+            ui::row("KEY", key_label(&dk), "opened the file key");
+            ui::row(
+                "CONTENT",
+                &ui::bytes(s.bytes),
+                &format!("sha256 {}", s.hex()),
+            );
+            if let Some(e) = expect {
+                if e != s.sha256 {
+                    return Err(Error::Decrypt(
+                        "the content authenticated, but its SHA-256 is not the expected one".into(),
+                    ));
+                }
+                ui::ok("SHA-256 matches the expected value");
+            }
+            ui::ok("authentication passed for every chunk, through the end of the file");
+            Ok(())
+        }
+        Cmd::Inspect { file } => {
+            let i = inspect::inspect(&file)?;
+            ui::title("INSPECT", "header only, NOT authenticated");
+            ui::row("FILE", &file.display().to_string(), &ui::bytes(i.file_len));
+            ui::row(
+                "FORMAT",
+                "age v1",
+                if i.header.armored {
+                    "ASCII armor"
+                } else {
+                    "binary"
+                },
+            );
+            for (tag, n) in i.counts() {
+                ui::row("STANZA", &format!("{n} x {tag}"), inspect::describe(tag));
+            }
+            match i.estimated_plaintext {
+                Some(n) => ui::row(
+                    "CONTENT",
+                    &format!("about {}", ui::bytes(n)),
+                    "from the file size",
+                ),
+                None if !i.header.armored => {
+                    ui::warn("the file size does not fit an age payload: probably cut short")
+                }
+                None => {}
+            }
+            if i.all_post_quantum() {
+                ui::row("POLICY", "post-quantum only", "as claimed by the header");
+            }
+            ui::warn(
+                "anyone can write a header; run `cryptlift verify` with the key to prove the file",
+            );
+            Ok(())
+        }
+        Cmd::Keygen { output } => {
+            txn::ensure_absent(&output)?;
+            let public = ops::keygen(&output, &now())?;
+            ui::title("KEYGEN", "ML-KEM-768 + X25519");
+            ui::row(
+                "IDENTITY",
+                &output.display().to_string(),
+                "secret: keep it, back it up",
+            );
+            ui::row("PUBLIC", &public, "share this one");
+            ui::warn(
+                "if this identity file is lost, files encrypted to it cannot be recovered by anyone",
+            );
+            #[cfg(windows)]
+            ui::warn(
+                "on Windows the file gets its folder's permissions: keep it in a folder only you can read",
+            );
+            Ok(())
+        }
+        Cmd::Recipient { identity } => {
+            let (list, classic) = keys::recipients_of(&identity)?;
+            for r in &list {
+                anstream::println!("{r}");
+            }
+            if classic > 0 {
+                ui::warn(&format!(
+                    "{classic} classic X25519 identit{} skipped: CryptLift does not encrypt to classic keys",
+                    if classic == 1 { "y" } else { "ies" }
+                ));
+            }
+            if list.is_empty() {
+                return Err(Error::Usage(
+                    "no post-quantum identities in that file".into(),
+                ));
+            }
+            Ok(())
+        }
+        Cmd::Doctor => {
+            doctor();
+            Ok(())
+        }
+    }
+}
+
+fn doctor() {
+    ui::title("DOCTOR", "");
+    ui::row("VERSION", env!("CARGO_PKG_VERSION"), "");
+    ui::row(
+        "BACKEND",
+        "age 0.13.0 (Rust)",
+        "encrypts: post-quantum + passphrase; decrypts also classic X25519",
+    );
+    ui::row(
+        "PLATFORM",
+        &format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        "",
+    );
+    let publish = if cfg!(target_os = "linux") {
+        "renameat2 RENAME_NOREPLACE (hard link fallback)"
+    } else if cfg!(target_os = "macos") {
+        "renamex_np RENAME_EXCL"
+    } else if cfg!(windows) {
+        "MoveFileExW without replace"
+    } else {
+        "hard link"
+    };
+    ui::row("PUBLISH", publish, "never replaces an existing name");
+    let term = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    ui::row(
+        "TERMINAL",
+        if term { "yes" } else { "no" },
+        if term {
+            "passphrase prompts work"
+        } else {
+            "use --passphrase-file"
+        },
+    );
+    let left = txn::leftovers(Path::new("."));
+    if left.is_empty() {
+        ui::row("LEFTOVERS", "none in this folder", "");
+    } else {
+        for p in left {
+            ui::warn(&format!(
+                "unfinished output from an interrupted run: {} (may hold plaintext; delete it)",
+                p.display()
+            ));
+        }
+    }
+}

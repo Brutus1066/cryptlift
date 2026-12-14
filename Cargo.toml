@@ -1,0 +1,35 @@
+[package]
+name = "cryptlift"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "File encryption with post-quantum age keys and a passphrase mode: never overwrites, publishes only finished files, checks its own output, and moves old ccrypt files over."
+repository = "https://github.com/Brutus1066/cryptlift"
+homepage = "https://kindware.dev"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["encryption", "age", "post-quantum", "ccrypt", "cli"]
+categories = ["command-line-utilities", "cryptography"]
+include = ["src/", "tests/", "README.md", "CHANGELOG.md", "LICENSE-*"]
+
+[dependencies]
+# Pinned on purpose: crypto comes only from age. `legacy-decrypt` (no `legacy`)
+# means classic X25519/ssh recipients cannot be encrypted to, only opened.
+age = { version = "=0.13.0", default-features = false, features = ["legacy-decrypt", "armor"] }
+anstream = "1.0.1"
+anstyle = "1.0.15"
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3.5.4"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+rpassword = "7.5.5"
+sha2 = "0.10"
+tempfile = "3.27.0"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

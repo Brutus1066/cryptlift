@@ -1,0 +1,358 @@
+//! The only place that touches the `age` crate's encryption and decryption.
+//!
+//! It streams with a fixed-size buffer (bounded memory), hashes the plaintext with
+//! SHA-256 on the way through, and maps age's errors to messages. No cryptography
+//! is implemented here.
+
+use std::io::{self, BufRead, Read, Write};
+use std::iter;
+
+use age::armor::ArmoredReader;
+use age::pq;
+use age::secrecy::SecretString;
+use age::{DecryptError, Decryptor, Encryptor};
+use sha2::{Digest as _, Sha256};
+
+use crate::error::{Error, Result};
+
+const BUF: usize = 64 * 1024;
+
+/// Default scrypt work factor (log2 N): the same as Go age's default, so files open
+/// with 256 MiB of memory on any machine. age's own default instead times the
+/// current machine (20 on the development PC = 1 GiB to decrypt), which can exceed
+/// the limit of 22 that Go age accepts.
+pub const DEFAULT_WORK_FACTOR: u8 = 18;
+/// Highest work factor CryptLift writes: Go age refuses to decrypt above 22.
+pub const MAX_WORK_FACTOR: u8 = 22;
+
+/// What to encrypt to.
+pub enum EncKey {
+    /// Passphrase and scrypt work factor (log2 N).
+    Passphrase(SecretString, u8),
+    Recipients(Vec<pq::Recipient>),
+}
+
+/// What to decrypt with.
+pub enum DecKey {
+    Passphrase(SecretString),
+    Identities(Vec<Box<dyn age::Identity + Send + Sync>>),
+}
+
+/// Byte count and SHA-256 of the plaintext that went through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+}
+
+impl Summary {
+    pub fn hex(&self) -> String {
+        self.sha256.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Called between buffers; returning true stops the work with `Error::Cancelled`.
+pub type Cancel<'a> = &'a dyn Fn() -> bool;
+
+/// Encrypts `input` into `output` as a binary age file. Returns the plaintext summary
+/// and the writer (finished, not yet flushed to disk by the caller).
+pub fn encrypt<R: Read, W: Write>(
+    key: &EncKey,
+    mut input: R,
+    output: W,
+    cancel: Cancel,
+) -> Result<(Summary, W)> {
+    let enc = match key {
+        EncKey::Passphrase(p, log_n) => {
+            let mut r = age::scrypt::Recipient::new(p.clone());
+            r.set_work_factor(*log_n);
+            Encryptor::with_recipients(iter::once(&r as &dyn age::Recipient))
+                .map_err(|e| Error::Usage(format!("passphrase encryption failed: {e}")))?
+        }
+        EncKey::Recipients(rs) => Encryptor::with_recipients(
+            rs.iter().map(|r| r as &dyn age::Recipient),
+        )
+        .map_err(|e| Error::Usage(format!("these recipients cannot be used together: {e}")))?,
+    };
+    let mut w = enc
+        .wrap_output(output)
+        .map_err(|e| Error::io("write the encrypted file", e))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; BUF]);
+    loop {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::io("read the source file", e)),
+        };
+        hasher.update(&buf[..n]);
+        total += n as u64;
+        w.write_all(&buf[..n])
+            .map_err(|e| Error::io("write the encrypted file", e))?;
+    }
+    let out = w
+        .finish()
+        .map_err(|e| Error::io("finish the encrypted file", e))?;
+    Ok((
+        Summary {
+            bytes: total,
+            sha256: hasher.finalize().into(),
+        },
+        out,
+    ))
+}
+
+/// Decrypts an age file (binary or ASCII-armored) into `output`. Every chunk is
+/// authenticated by age; an error at any point, including a cut-short file, means the
+/// output must be thrown away.
+pub fn decrypt<R: BufRead, W: Write>(
+    key: &DecKey,
+    input: R,
+    mut output: W,
+    cancel: Cancel,
+) -> Result<(Summary, W)> {
+    let d = Decryptor::new_buffered(ArmoredReader::new(input)).map_err(header_error)?;
+    let mut reader = match key {
+        DecKey::Passphrase(p) => {
+            if !d.is_scrypt() {
+                return Err(Error::Decrypt(
+                    "this file is encrypted to keys, not to a passphrase; use --identity".into(),
+                ));
+            }
+            let id = age::scrypt::Identity::new(p.clone());
+            d.decrypt(iter::once(&id as &dyn age::Identity))
+                .map_err(key_error)?
+        }
+        DecKey::Identities(ids) => {
+            if d.is_scrypt() {
+                return Err(Error::Decrypt(
+                    "this file is protected by a passphrase, not a key; use --passphrase".into(),
+                ));
+            }
+            d.decrypt(ids.iter().map(|b| b.as_ref() as &dyn age::Identity))
+                .map_err(key_error)?
+        }
+    };
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; BUF]);
+    loop {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(stream_error(e)),
+        };
+        hasher.update(&buf[..n]);
+        total += n as u64;
+        output
+            .write_all(&buf[..n])
+            .map_err(|e| Error::io("write the decrypted output", e))?;
+    }
+    Ok((
+        Summary {
+            bytes: total,
+            sha256: hasher.finalize().into(),
+        },
+        output,
+    ))
+}
+
+pub const TAMPERED: &str =
+    "the encrypted data failed authentication: the file is damaged, cut short or was changed";
+
+fn stream_error(e: io::Error) -> Error {
+    match e.kind() {
+        // age reports a failed chunk tag, a missing final chunk and bad armor as
+        // InvalidData / UnexpectedEof. Real disk errors keep their own kind.
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            Error::Decrypt(TAMPERED.into())
+        }
+        _ => Error::io("read the encrypted file", e),
+    }
+}
+
+fn header_error(e: DecryptError) -> Error {
+    match e {
+        DecryptError::Io(io)
+            if io.kind() != io::ErrorKind::InvalidData
+                && io.kind() != io::ErrorKind::UnexpectedEof =>
+        {
+            Error::io("read the encrypted file", io)
+        }
+        DecryptError::UnknownFormat => {
+            Error::Decrypt("this is an age file of a newer, unknown version".into())
+        }
+        _ => Error::Decrypt("not an age file, or its header is damaged".into()),
+    }
+}
+
+fn key_error(e: DecryptError) -> Error {
+    match e {
+        DecryptError::NoMatchingKeys => {
+            Error::Decrypt("none of the given keys can open this file".into())
+        }
+        DecryptError::DecryptionFailed | DecryptError::KeyDecryptionFailed => {
+            Error::Decrypt("wrong passphrase or key, or the file header is damaged".into())
+        }
+        DecryptError::InvalidMac => Error::Decrypt(
+            "the header failed its authentication check: the file was damaged or changed".into(),
+        ),
+        DecryptError::ExcessiveWork { required, target } => Error::Decrypt(format!(
+            "this passphrase file asks for far more work (scrypt 2^{required}) than this machine \
+             allows (up to 2^{}); refused to avoid a very long wait or a hostile file",
+            target + 4
+        )),
+        DecryptError::Io(io) => Error::io("read the encrypted file", io),
+        other => Error::Decrypt(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn never() -> bool {
+        false
+    }
+
+    fn pq_pair() -> (Vec<pq::Recipient>, DecKey) {
+        let id = pq::Identity::generate();
+        let r = id.to_public();
+        (vec![r], DecKey::Identities(vec![Box::new(id)]))
+    }
+
+    #[test]
+    fn roundtrip_sizes_around_chunk_edges() {
+        let (rs, dk) = pq_pair();
+        let ek = EncKey::Recipients(rs);
+        for len in [0usize, 1, 65535, 65536, 65537, 3 * 65536, 200_000] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let (s1, ct) = encrypt(&ek, &data[..], Vec::new(), &never).unwrap();
+            let (s2, pt) = decrypt(&dk, Cursor::new(ct), Vec::new(), &never).unwrap();
+            assert_eq!(pt, data, "len {len}");
+            assert_eq!(s1, s2);
+            assert_eq!(s1.bytes, len as u64);
+        }
+    }
+
+    #[test]
+    fn every_single_byte_flip_is_rejected() {
+        let (rs, dk) = pq_pair();
+        let (_, ct) = encrypt(
+            &EncKey::Recipients(rs),
+            &b"short secret"[..],
+            Vec::new(),
+            &never,
+        )
+        .unwrap();
+        for i in 0..ct.len() {
+            let mut bad = ct.clone();
+            bad[i] ^= 0x01;
+            assert!(
+                decrypt(&dk, Cursor::new(bad), Vec::new(), &never).is_err(),
+                "flip at byte {i} of {} was accepted",
+                ct.len()
+            );
+        }
+    }
+
+    #[test]
+    fn every_truncation_is_rejected() {
+        let (rs, dk) = pq_pair();
+        let data = vec![7u8; 70_000]; // two chunks
+        let (_, ct) = encrypt(&EncKey::Recipients(rs), &data[..], Vec::new(), &never).unwrap();
+        // Every cut in the payload area, and a sample in the header.
+        for cut in (0..ct.len()).step_by(97).chain(ct.len() - 20..ct.len()) {
+            let r = decrypt(&dk, Cursor::new(ct[..cut].to_vec()), Vec::new(), &never);
+            assert!(r.is_err(), "cut at {cut} of {} was accepted", ct.len());
+        }
+    }
+
+    #[test]
+    fn appended_bytes_are_rejected() {
+        let (rs, dk) = pq_pair();
+        let (_, mut ct) =
+            encrypt(&EncKey::Recipients(rs), &b"abc"[..], Vec::new(), &never).unwrap();
+        ct.push(0);
+        assert!(decrypt(&dk, Cursor::new(ct), Vec::new(), &never).is_err());
+    }
+
+    #[test]
+    fn wrong_identity_says_no_matching_key() {
+        let (rs, _) = pq_pair();
+        let (_, other) = pq_pair();
+        let (_, ct) = encrypt(&EncKey::Recipients(rs), &b"x"[..], Vec::new(), &never).unwrap();
+        let e = decrypt(&other, Cursor::new(ct), Vec::new(), &never).unwrap_err();
+        assert!(e.to_string().contains("none of the given keys"), "{e}");
+        assert_eq!(e.exit_code(), crate::error::EXIT_DECRYPT);
+    }
+
+    #[test]
+    fn passphrase_roundtrip_and_wrong_passphrase() {
+        let ek = EncKey::Passphrase(
+            SecretString::from("correct horse battery".to_owned()),
+            DEFAULT_WORK_FACTOR,
+        );
+        let (_, ct) = encrypt(&ek, &b"hello"[..], Vec::new(), &never).unwrap();
+        let line2 = String::from_utf8_lossy(&ct)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        assert!(
+            line2.starts_with("-> scrypt ") && line2.ends_with(" 18"),
+            "{line2}"
+        );
+        let ok = DecKey::Passphrase(SecretString::from("correct horse battery".to_owned()));
+        let (_, pt) = decrypt(&ok, Cursor::new(ct.clone()), Vec::new(), &never).unwrap();
+        assert_eq!(pt, b"hello");
+        let bad = DecKey::Passphrase(SecretString::from("wrong".to_owned()));
+        let e = decrypt(&bad, Cursor::new(ct.clone()), Vec::new(), &never).unwrap_err();
+        assert_eq!(e.exit_code(), crate::error::EXIT_DECRYPT);
+        // Identities on a passphrase file give a clear message.
+        let (_, ids) = pq_pair();
+        let e = decrypt(&ids, Cursor::new(ct), Vec::new(), &never).unwrap_err();
+        assert!(e.to_string().contains("passphrase"), "{e}");
+    }
+
+    #[test]
+    fn header_says_mlkem768x25519_and_nothing_weaker() {
+        let (rs, _) = pq_pair();
+        let (_, ct) = encrypt(&EncKey::Recipients(rs), &b"x"[..], Vec::new(), &never).unwrap();
+        let head = String::from_utf8_lossy(&ct[..ct.len().min(200)]).to_string();
+        assert!(
+            head.starts_with("age-encryption.org/v1\n-> mlkem768x25519 "),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn several_pq_recipients_each_decrypt() {
+        let a = pq::Identity::generate();
+        let b = pq::Identity::generate();
+        let ek = EncKey::Recipients(vec![a.to_public(), b.to_public()]);
+        let (_, ct) = encrypt(&ek, &b"shared"[..], Vec::new(), &never).unwrap();
+        for id in [a, b] {
+            let dk = DecKey::Identities(vec![Box::new(id)]);
+            let (_, pt) = decrypt(&dk, Cursor::new(ct.clone()), Vec::new(), &never).unwrap();
+            assert_eq!(pt, b"shared");
+        }
+    }
+
+    #[test]
+    fn cancel_stops_with_cancelled() {
+        let (rs, _) = pq_pair();
+        let e = encrypt(&EncKey::Recipients(rs), &b"x"[..], Vec::new(), &|| true).unwrap_err();
+        assert!(matches!(e, Error::Cancelled));
+    }
+}

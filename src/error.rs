@@ -1,0 +1,63 @@
+//! One error type for the whole tool, with a fixed exit code per kind.
+
+use std::fmt;
+use std::io;
+use std::path::Path;
+
+/// Exit codes. Kept small and stable so scripts can rely on them.
+pub const EXIT_OK: i32 = 0;
+/// Usage problems, refused actions (existing destination, weak policy), I/O errors.
+pub const EXIT_ERROR: i32 = 1;
+/// The file could not be opened with the given key, or failed authentication.
+pub const EXIT_DECRYPT: i32 = 2;
+/// Ctrl-C: the partial output was removed.
+pub const EXIT_CANCELLED: i32 = 130;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The user asked for something CryptLift will not do, or gave bad input.
+    Usage(String),
+    /// A safety rule stopped the action (existing destination, changed source, ...).
+    Refused(String),
+    /// An operating-system error, with what was being done.
+    Io { what: String, source: io::Error },
+    /// Wrong key, no matching key, or the data failed authentication.
+    Decrypt(String),
+    /// Ctrl-C was pressed; nothing was published.
+    Cancelled,
+}
+
+impl Error {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Error::Usage(_) | Error::Refused(_) | Error::Io { .. } => EXIT_ERROR,
+            Error::Decrypt(_) => EXIT_DECRYPT,
+            Error::Cancelled => EXIT_CANCELLED,
+        }
+    }
+
+    pub fn io(what: impl Into<String>, source: io::Error) -> Self {
+        Error::Io {
+            what: what.into(),
+            source,
+        }
+    }
+
+    pub fn io_path(verb: &str, path: &Path, source: io::Error) -> Self {
+        Error::io(format!("{verb} {}", path.display()), source)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Usage(m) | Error::Refused(m) | Error::Decrypt(m) => f.write_str(m),
+            Error::Io { what, source } => write!(f, "could not {what}: {source}"),
+            Error::Cancelled => f.write_str("cancelled; the unfinished output was removed"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
