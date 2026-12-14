@@ -1,24 +1,52 @@
-//! Terminal output. Colour only when the stream is a terminal and NO_COLOR is unset
-//! (handled by anstream). Secrets never pass through here.
+//! Terminal output in the green-on-dark Kindware look. Colour only when the stream
+//! is a terminal and NO_COLOR is unset (handled by anstream). Secrets never pass
+//! through here.
 
 use anstream::{eprintln, println};
 use anstyle::{AnsiColor, Style};
 
-const LIME: Style = AnsiColor::BrightGreen.on_default().bold();
-const DIM: Style = AnsiColor::BrightBlack.on_default();
-const LABEL: Style = AnsiColor::Green.on_default();
+pub const LIME: Style = AnsiColor::BrightGreen.on_default().bold();
+pub const DIM: Style = AnsiColor::BrightBlack.on_default();
+pub const LABEL: Style = AnsiColor::Green.on_default();
 const WARN: Style = AnsiColor::Yellow.on_default().bold();
 const BAD: Style = AnsiColor::BrightRed.on_default().bold();
 
-pub fn title(t: &str, sub: &str) {
-    println!("{LIME}CRYPTLIFT{LIME:#} {DIM}/{DIM:#} {LIME}{t}{LIME:#}  {DIM}{sub}{DIM:#}");
+const WIDTH: usize = 62;
+
+pub fn rule() {
+    println!("{LABEL}{}{LABEL:#}", "─".repeat(WIDTH));
 }
 
+pub fn banner() {
+    println!();
+    for line in [
+        r"   ___ _____   _____ _____ _    ___ ___ _____ ",
+        r"  / __| _ \ \ / / _ \_   _| |  |_ _| __|_   _|",
+        r" | (__|   /\ V /|  _/ | | | |__ | || _|  | |  ",
+        r"  \___|_|_\ |_| |_|   |_| |____|___|_|   |_|  ",
+    ] {
+        println!("{LIME}{line}{LIME:#}");
+    }
+    println!();
+    println!("  FILE ENCRYPTION / LOCAL FIRST");
+    println!("  {DIM}KINDWARE.DEV  /  LAZYFROG{DIM:#}");
+    rule();
+}
+
+pub fn title(t: &str, sub: &str) {
+    println!();
+    println!("{LIME}CRYPTLIFT / {t}{LIME:#}");
+    if !sub.is_empty() {
+        println!("{DIM}{sub}{DIM:#}");
+    }
+    rule();
+}
+
+/// A labelled value with an optional explanation on the line below it.
 pub fn row(label: &str, value: &str, note: &str) {
-    if note.is_empty() {
-        println!("  {LABEL}{label:<10}{LABEL:#} {value}");
-    } else {
-        println!("  {LABEL}{label:<10}{LABEL:#} {value}  {DIM}{note}{DIM:#}");
+    println!("  {LABEL}{label:<10}{LABEL:#} {value}");
+    if !note.is_empty() {
+        println!("             {DIM}{note}{DIM:#}");
     }
 }
 

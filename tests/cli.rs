@@ -378,3 +378,31 @@ fn killed_mid_write_leaves_source_intact_and_no_output() {
     let o = cl(&d, &["doctor"]);
     assert!(text(&o).contains("unfinished output"), "{}", text(&o));
 }
+
+#[test]
+fn demo_runs_and_leaves_nothing() {
+    let (_t, d) = setup();
+    let before = fs::read_dir(&d).unwrap().count();
+    let o = cl(&d, &["demo"]);
+    assert!(o.status.success(), "{}", text(&o));
+    for want in [
+        "authentication passed",
+        "refused",
+        "rejected, no file written",
+    ] {
+        assert!(text(&o).contains(want), "{want}: {}", text(&o));
+    }
+    assert!(
+        !text(&o).contains('\u{1b}'),
+        "no colour codes with NO_COLOR or a pipe"
+    );
+    assert_eq!(fs::read_dir(&d).unwrap().count(), before);
+}
+
+#[test]
+fn no_command_without_a_terminal_prints_help() {
+    let (_t, d) = setup();
+    let o = cl(&d, &[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(text(&o).contains("Usage"), "{}", text(&o));
+}

@@ -121,9 +121,34 @@ fn read_small_text(path: &Path, limit: u64) -> Result<Zeroizing<String>> {
             limit
         )));
     }
-    let s = std::str::from_utf8(&buf)
-        .map_err(|_| Error::Usage(format!("{} is not UTF-8 text", path.display())))?;
-    Ok(Zeroizing::new(s.to_owned()))
+    decode_text(&buf)
+        .ok_or_else(|| Error::Usage(format!("{} is not UTF-8 or UTF-16 text", path.display())))
+}
+
+/// Decodes a key file, removing a byte-order mark. Windows PowerShell 5.1 writes
+/// UTF-16 with `>` and adds a UTF-8 mark with `Set-Content -Encoding utf8`; left in
+/// place, that mark would silently become part of a passphrase.
+fn decode_text(bytes: &[u8]) -> Option<Zeroizing<String>> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (pairs, odd) = rest.as_chunks::<2>();
+        if !odd.is_empty() {
+            return None;
+        }
+        let mut out = Zeroizing::new(String::with_capacity(rest.len() * 2));
+        for c in char::decode_utf16(pairs.iter().map(|p| unit(*p))) {
+            out.push(c.ok()?);
+        }
+        Some(out)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => {
+            let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+            let s = std::str::from_utf8(body).ok()?;
+            Some(Zeroizing::new(s.to_owned()))
+        }
+    }
 }
 
 /// Identities loaded from one or more identity files.
@@ -325,6 +350,28 @@ mod tests {
         assert!(e.contains("SECRET"), "{e}");
         let e = parse_recipient("age1pq1notvalid").unwrap_err();
         assert!(e.contains("not a valid"), "{e}");
+    }
+
+    #[test]
+    fn byte_order_marks_and_utf16_are_handled() {
+        let want = "pässword 1";
+        let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+        utf8.extend_from_slice(want.as_bytes());
+        let mut le = vec![0xFF, 0xFE];
+        let mut be = vec![0xFE, 0xFF];
+        for u in want.encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        for bytes in [&utf8, &le, &be, &want.as_bytes().to_vec()] {
+            assert_eq!(decode_text(bytes).unwrap().as_str(), want, "{bytes:?}");
+        }
+        assert!(decode_text(&[0xFF, 0xFE, 0x41]).is_none(), "odd length");
+        assert!(
+            decode_text(&[0xFF, 0xFE, 0x00, 0xD8]).is_none(),
+            "lone surrogate"
+        );
+        assert!(decode_text(&[0x80, 0x81]).is_none(), "not UTF-8");
     }
 
     #[test]

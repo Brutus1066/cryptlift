@@ -80,17 +80,11 @@ mod unix {
     }
 
     fn sha256(data: &[u8]) -> String {
-        // Use the tool itself would be circular; use a tiny independent check
-        // through the system sha256sum.
-        let mut c = Command::new("sha256sum")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        c.stdin.take().unwrap().write_all(data).unwrap();
-        let o = c.wait_with_output().unwrap();
-        String::from_utf8(o.stdout).unwrap()[..64].to_owned()
+        use sha2::Digest as _;
+        sha2::Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     /// Encrypts `data` with the real ccrypt into `dir/name.cpt`.

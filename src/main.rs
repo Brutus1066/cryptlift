@@ -1,9 +1,13 @@
+mod demo;
+mod menu;
+
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use cryptlift::backend::{DecKey, EncKey};
 use cryptlift::error::{Error, Result};
@@ -14,11 +18,11 @@ use cryptlift::{inspect, keys, migrate, ops, txn, ui};
     name = "cryptlift",
     version,
     about = "File encryption with post-quantum age keys or a passphrase. Never overwrites; publishes only finished, checked files.",
-    after_help = "Exit codes: 0 done, 1 error or refused, 2 could not decrypt / failed authentication, 130 cancelled.\nhttps://kindware.dev"
+    after_help = "Run without a command in a terminal for the menu.\nExit codes: 0 done, 1 error or refused, 2 could not decrypt / failed authentication, 130 cancelled.\nhttps://kindware.dev"
 )]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -96,6 +100,8 @@ enum Cmd {
     },
     /// Show what this build and platform support
     Doctor,
+    /// A full round with made-up data in a temporary folder
+    Demo,
 }
 
 #[derive(Args)]
@@ -131,23 +137,72 @@ struct DecArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            ui::error(&e.to_string());
-            ExitCode::from(e.exit_code() as u8)
+    match cli.cmd {
+        Some(cmd) => ExitCode::from(report(run(cmd))),
+        None if std::io::stdin().is_terminal() => {
+            menu::run(|args| match Cli::try_parse_from(args) {
+                Ok(Cli { cmd: Some(cmd) }) => {
+                    report(run(cmd));
+                }
+                Ok(Cli { cmd: None }) => {}
+                Err(e) => ui::error(&e.to_string()),
+            });
+            ExitCode::SUCCESS
+        }
+        None => {
+            let _ = Cli::command().print_help();
+            ExitCode::from(2)
         }
     }
 }
 
-/// Installs the Ctrl-C handler (after any passphrase prompt) and returns the flag.
-fn cancel_flag() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let f = flag.clone();
-    // If a handler cannot be installed, Ctrl-C kills the process; the temporary
-    // file is then left behind and `doctor` lists it.
-    let _ = ctrlc::set_handler(move || f.store(true, Ordering::SeqCst));
-    flag
+/// Prints an error, if any, and returns the exit code.
+fn report(result: Result<()>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            ui::error(&e.to_string());
+            e.exit_code() as u8
+        }
+    }
+}
+
+static CANCEL: AtomicBool = AtomicBool::new(false);
+static WORKING: AtomicBool = AtomicBool::new(false);
+static HANDLER: Once = Once::new();
+
+/// Marks a cancellable operation. While one is alive, Ctrl-C sets the flag and the
+/// operation removes its unfinished output; otherwise (at the menu) it exits.
+struct Cancellable;
+
+impl Cancellable {
+    /// Call after any passphrase prompt.
+    fn start() -> Self {
+        CANCEL.store(false, Ordering::SeqCst);
+        WORKING.store(true, Ordering::SeqCst);
+        // Only one handler can ever be installed. If that fails, Ctrl-C kills the
+        // process; the temporary file is then left behind and `doctor` lists it.
+        HANDLER.call_once(|| {
+            let _ = ctrlc::set_handler(|| {
+                if WORKING.load(Ordering::SeqCst) {
+                    CANCEL.store(true, Ordering::SeqCst);
+                } else {
+                    std::process::exit(cryptlift::error::EXIT_CANCELLED);
+                }
+            });
+        });
+        Cancellable
+    }
+}
+
+impl Drop for Cancellable {
+    fn drop(&mut self) {
+        WORKING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn cancelled() -> bool {
+    CANCEL.load(Ordering::SeqCst)
 }
 
 fn dec_key(a: &DecArgs) -> Result<DecKey> {
@@ -229,8 +284,8 @@ fn now() -> String {
         .to_string()
 }
 
-fn run(cli: Cli) -> Result<()> {
-    match cli.cmd {
+fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
         Cmd::Encrypt {
             file,
             output,
@@ -241,10 +296,8 @@ fn run(cli: Cli) -> Result<()> {
             let dest = output.unwrap_or_else(|| ops::default_encrypt_name(&file));
             txn::ensure_absent(&dest)?;
             let (ek, check, label) = enc_key(&key, &check_identity, work_factor, "Passphrase: ")?;
-            let flag = cancel_flag();
-            let r = ops::encrypt_file(&file, &dest, &ek, check.as_ref(), &|| {
-                flag.load(Ordering::SeqCst)
-            })?;
+            let _guard = Cancellable::start();
+            let r = ops::encrypt_file(&file, &dest, &ek, check.as_ref(), &cancelled)?;
             ui::title("ENCRYPT", "");
             ui::row(
                 "SOURCE",
@@ -280,8 +333,8 @@ fn run(cli: Cli) -> Result<()> {
             txn::ensure_absent(&dest)?;
             inspect::precheck(&file)?;
             let dk = dec_key(&key)?;
-            let flag = cancel_flag();
-            let s = ops::decrypt_file(&file, &dest, &dk, &|| flag.load(Ordering::SeqCst))?;
+            let _guard = Cancellable::start();
+            let s = ops::decrypt_file(&file, &dest, &dk, &cancelled)?;
             ui::title("DECRYPT", "");
             ui::row(
                 "SOURCE",
@@ -305,8 +358,8 @@ fn run(cli: Cli) -> Result<()> {
                 .transpose()?;
             let h = inspect::precheck(&file)?;
             let dk = dec_key(&key)?;
-            let flag = cancel_flag();
-            let s = ops::verify_file(&file, &dk, &|| flag.load(Ordering::SeqCst))?;
+            let _guard = Cancellable::start();
+            let s = ops::verify_file(&file, &dk, &cancelled)?;
             ui::title("VERIFY", "");
             ui::row("FILE", &file.display().to_string(), "read only");
             ui::row(
@@ -444,10 +497,8 @@ fn run(cli: Cli) -> Result<()> {
             let (ek, check, label) =
                 enc_key(&key, &check_identity, work_factor, "New passphrase: ")?;
             let check = check.expect("checked above: passphrase or --check-identity");
-            let flag = cancel_flag();
-            let r = migrate::migrate(&cc, &file, &dest, &legacy, &ek, &check, expect, &|| {
-                flag.load(Ordering::SeqCst)
-            })?;
+            let _guard = Cancellable::start();
+            let r = migrate::migrate(&cc, &file, &dest, &legacy, &ek, &check, expect, &cancelled)?;
             ui::title("MIGRATION", "ccrypt to age");
             ui::row(
                 "SOURCE",
@@ -500,6 +551,7 @@ fn run(cli: Cli) -> Result<()> {
             doctor();
             Ok(())
         }
+        Cmd::Demo => demo::run(&now()),
     }
 }
 
