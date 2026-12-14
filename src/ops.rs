@@ -70,22 +70,7 @@ pub fn encrypt_file(
         .len();
     let self_checked = match check {
         Some(dk) => {
-            let f = out.file();
-            f.seek(SeekFrom::Start(0))
-                .map_err(|e| Error::io("re-read the new file", e))?;
-            let again = backend::decrypt(dk, BufReader::new(&*f), io::sink(), cancel)
-                .map_err(|e| match e {
-                    Error::Cancelled => Error::Cancelled,
-                    other => Error::Refused(format!(
-                        "self-check failed, nothing was published: the new file could not be opened again ({other})"
-                    )),
-                })?
-                .0;
-            if again != plaintext {
-                return Err(Error::Refused(
-                    "self-check failed, nothing was published: decrypting the new file did not give the same bytes".into(),
-                ));
-            }
+            self_check(&mut out, dk, plaintext, cancel)?;
             true
         }
         None => false,
@@ -96,6 +81,33 @@ pub fn encrypt_file(
         ciphertext_len,
         self_checked,
     })
+}
+
+/// Decrypts the unpublished output again from disk and requires exactly the same
+/// plaintext (size and SHA-256). Any failure means nothing may be published.
+pub(crate) fn self_check(
+    out: &mut Output,
+    dk: &DecKey,
+    expected: Summary,
+    cancel: Cancel,
+) -> Result<()> {
+    let f = out.file();
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| Error::io("re-read the new file", e))?;
+    let again = backend::decrypt(dk, BufReader::new(&*f), io::sink(), cancel)
+        .map_err(|e| match e {
+            Error::Cancelled => Error::Cancelled,
+            other => Error::Refused(format!(
+                "self-check failed, nothing was published: the new file could not be opened again ({other})"
+            )),
+        })?
+        .0;
+    if again != expected {
+        return Err(Error::Refused(
+            "self-check failed, nothing was published: decrypting the new file did not give the same bytes".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Decrypts `src` to a new file `dest`. The plaintext stays in a private temporary

@@ -5,10 +5,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_cryptlift");
+/// The binary under test; CRYPTLIFT_BIN overrides it (to run a cross-built test
+/// suite on another system).
+fn bin() -> PathBuf {
+    std::env::var_os("CRYPTLIFT_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_cryptlift")))
+}
 
 fn cl(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+    Command::new(bin())
         .args(args)
         .current_dir(dir)
         .env("NO_COLOR", "1")
@@ -334,7 +340,7 @@ fn killed_mid_write_leaves_source_intact_and_no_output() {
         let f = fs::File::create(d.join("large.bin")).unwrap();
         f.set_len(size).unwrap();
     }
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args(["encrypt", "large.bin", "-R", "rec.txt"])
         .current_dir(&d)
         .stdout(Stdio::null())

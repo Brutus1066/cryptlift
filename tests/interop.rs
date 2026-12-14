@@ -8,7 +8,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const BIN: &str = env!("CARGO_BIN_EXE_cryptlift");
+/// The binary under test; CRYPTLIFT_BIN overrides it (cross-built suites).
+fn bin() -> PathBuf {
+    std::env::var_os("CRYPTLIFT_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_cryptlift")))
+}
 
 fn tool_dir(var: &str) -> Option<PathBuf> {
     match std::env::var_os(var) {
@@ -42,7 +47,7 @@ fn run(cmd: &mut Command) -> Output {
 }
 
 fn cl(args: &[&dyn AsRef<std::ffi::OsStr>]) -> Command {
-    let mut c = Command::new(BIN);
+    let mut c = Command::new(bin());
     for a in args {
         c.arg(a);
     }

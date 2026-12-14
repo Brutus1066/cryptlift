@@ -267,6 +267,11 @@ pub fn passphrase_from_file(path: &Path) -> Result<SecretString> {
 
 /// Asks for a passphrase on the terminal (never echoed). With `confirm`, asks twice.
 pub fn passphrase_from_terminal(confirm: bool) -> Result<SecretString> {
+    secret_from_terminal("Passphrase: ", confirm)
+}
+
+/// Asks for a secret on the terminal with a given prompt (never echoed).
+pub fn secret_from_terminal(prompt: &str, confirm: bool) -> Result<SecretString> {
     // rpassword reads the console itself (CONIN$ / /dev/tty), not stdin, so without
     // this check a script with no one at the keyboard would wait forever.
     if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -275,7 +280,7 @@ pub fn passphrase_from_terminal(confirm: bool) -> Result<SecretString> {
         ));
     }
     let first = Zeroizing::new(
-        rpassword::prompt_password("Passphrase: ")
+        rpassword::prompt_password(prompt)
             .map_err(|e| Error::io("read the passphrase from the terminal (use --passphrase-file when no terminal is attached)", e))?,
     );
     if first.is_empty() {
@@ -283,7 +288,7 @@ pub fn passphrase_from_terminal(confirm: bool) -> Result<SecretString> {
     }
     if confirm {
         let again = Zeroizing::new(
-            rpassword::prompt_password("Same passphrase again: ")
+            rpassword::prompt_password("Same again: ")
                 .map_err(|e| Error::io("read the passphrase from the terminal", e))?,
         );
         if *again != *first {

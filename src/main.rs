@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 
 use cryptlift::backend::{DecKey, EncKey};
 use cryptlift::error::{Error, Result};
-use cryptlift::{inspect, keys, ops, txn, ui};
+use cryptlift::{inspect, keys, migrate, ops, txn, ui};
 
 #[derive(Parser)]
 #[command(
@@ -67,6 +67,33 @@ enum Cmd {
     },
     /// Print the public recipient(s) of an identity file
     Recipient { identity: PathBuf },
+    /// Move one ccrypt .cpt file to a new .age file (the .cpt is kept)
+    Migrate {
+        /// The .cpt file
+        file: PathBuf,
+        /// Output file (default: FILE with .cpt replaced by .age). Never overwritten.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        key: EncArgs,
+        /// Identity file that must open the new file before it is published
+        /// (required with recipients)
+        #[arg(long = "check-identity", value_name = "FILE")]
+        check_identity: Vec<PathBuf>,
+        /// Passphrase mode: scrypt work factor 18-22 (default 18)
+        #[arg(long = "work-factor", value_name = "N", value_parser = clap::value_parser!(u8).range(18..=22))]
+        work_factor: Option<u8>,
+        /// Read the old ccrypt key from the first line of this file (default: ask)
+        #[arg(long = "ccrypt-key-file", value_name = "FILE")]
+        ccrypt_key_file: Option<PathBuf>,
+        /// Path to the ccrypt program (default: search PATH)
+        #[arg(long = "ccrypt", value_name = "PATH")]
+        ccrypt: Option<PathBuf>,
+        /// Require this SHA-256 of the recovered content (from before the file
+        /// was encrypted with ccrypt); the only way to prove the old file was intact
+        #[arg(long = "expect-sha256", value_name = "HEX")]
+        expect_sha256: Option<String>,
+    },
     /// Show what this build and platform support
     Doctor,
 }
@@ -144,6 +171,58 @@ fn key_label(k: &DecKey) -> &'static str {
     }
 }
 
+/// Builds the encryption key from the options; the second value is the key used
+/// for the self-check (always present in passphrase mode).
+fn enc_key(
+    key: &EncArgs,
+    check_identity: &[PathBuf],
+    work_factor: Option<u8>,
+    prompt: &str,
+) -> Result<(EncKey, Option<DecKey>, String)> {
+    if key.passphrase || key.passphrase_file.is_some() {
+        if !check_identity.is_empty() {
+            return Err(Error::Usage(
+                "--check-identity is for recipient mode; passphrase files are always checked"
+                    .into(),
+            ));
+        }
+        let p = match &key.passphrase_file {
+            Some(f) => keys::passphrase_from_file(f)?,
+            None => keys::secret_from_terminal(prompt, true)?,
+        };
+        let wf = work_factor.unwrap_or(cryptlift::backend::DEFAULT_WORK_FACTOR);
+        return Ok((
+            EncKey::Passphrase(p.clone(), wf),
+            Some(DecKey::Passphrase(p)),
+            format!("passphrase (scrypt, work factor {wf})"),
+        ));
+    }
+    if work_factor.is_some() {
+        return Err(Error::Usage(
+            "--work-factor is only for passphrase mode".into(),
+        ));
+    }
+    let rs = keys::load_recipients(&key.recipient, &key.recipients_file)?;
+    let n = rs.len();
+    let check = if check_identity.is_empty() {
+        None
+    } else {
+        let ids = keys::load_identities(check_identity)?;
+        for w in &ids.warnings {
+            ui::warn(w);
+        }
+        Some(DecKey::Identities(ids.list))
+    };
+    Ok((
+        EncKey::Recipients(rs),
+        check,
+        format!(
+            "{n} post-quantum recipient{} (ML-KEM-768 + X25519)",
+            if n == 1 { "" } else { "s" }
+        ),
+    ))
+}
+
 fn now() -> String {
     jiff::Timestamp::now()
         .strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -161,48 +240,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let dest = output.unwrap_or_else(|| ops::default_encrypt_name(&file));
             txn::ensure_absent(&dest)?;
-            let (ek, check, label) = if key.passphrase || key.passphrase_file.is_some() {
-                if !check_identity.is_empty() {
-                    return Err(Error::Usage(
-                        "--check-identity is for recipient mode; passphrase files are always checked".into(),
-                    ));
-                }
-                let p = match &key.passphrase_file {
-                    Some(f) => keys::passphrase_from_file(f)?,
-                    None => keys::passphrase_from_terminal(true)?,
-                };
-                let wf = work_factor.unwrap_or(cryptlift::backend::DEFAULT_WORK_FACTOR);
-                (
-                    EncKey::Passphrase(p.clone(), wf),
-                    Some(DecKey::Passphrase(p)),
-                    format!("passphrase (scrypt, work factor {wf})"),
-                )
-            } else {
-                if work_factor.is_some() {
-                    return Err(Error::Usage(
-                        "--work-factor is only for passphrase mode".into(),
-                    ));
-                }
-                let rs = keys::load_recipients(&key.recipient, &key.recipients_file)?;
-                let n = rs.len();
-                let check = if check_identity.is_empty() {
-                    None
-                } else {
-                    let ids = keys::load_identities(&check_identity)?;
-                    for w in &ids.warnings {
-                        ui::warn(w);
-                    }
-                    Some(DecKey::Identities(ids.list))
-                };
-                (
-                    EncKey::Recipients(rs),
-                    check,
-                    format!(
-                        "{n} post-quantum recipient{} (ML-KEM-768 + X25519)",
-                        if n == 1 { "" } else { "s" }
-                    ),
-                )
-            };
+            let (ek, check, label) = enc_key(&key, &check_identity, work_factor, "Passphrase: ")?;
             let flag = cancel_flag();
             let r = ops::encrypt_file(&file, &dest, &ek, check.as_ref(), &|| {
                 flag.load(Ordering::SeqCst)
@@ -365,6 +403,99 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Migrate {
+            file,
+            output,
+            key,
+            check_identity,
+            work_factor,
+            ccrypt_key_file,
+            ccrypt,
+            expect_sha256,
+        } => {
+            if cfg!(windows) {
+                return Err(Error::Usage(
+                    "ccrypt migration is not supported on Windows in this version (not tested there); \
+                     run it on Linux or macOS"
+                        .into(),
+                ));
+            }
+            let expect = expect_sha256
+                .as_deref()
+                .map(ops::parse_sha256)
+                .transpose()?;
+            let dest = match output {
+                Some(o) => o,
+                None => migrate::default_name(&file)?,
+            };
+            txn::ensure_absent(&dest)?;
+            let cc = migrate::find(ccrypt.as_deref())?;
+            if !key.passphrase && key.passphrase_file.is_none() && check_identity.is_empty() {
+                return Err(Error::Usage(
+                    "migration must prove the new file opens before it is published: add --check-identity \
+                     with the identity file of one recipient"
+                        .into(),
+                ));
+            }
+            let legacy = match &ccrypt_key_file {
+                Some(f) => keys::passphrase_from_file(f)?,
+                None => keys::secret_from_terminal("Old ccrypt key: ", false)?,
+            };
+            let (ek, check, label) =
+                enc_key(&key, &check_identity, work_factor, "New passphrase: ")?;
+            let check = check.expect("checked above: passphrase or --check-identity");
+            let flag = cancel_flag();
+            let r = migrate::migrate(&cc, &file, &dest, &legacy, &ek, &check, expect, &|| {
+                flag.load(Ordering::SeqCst)
+            })?;
+            ui::title("MIGRATION", "ccrypt to age");
+            ui::row(
+                "SOURCE",
+                &file.display().to_string(),
+                "original kept, unchanged",
+            );
+            ui::row(
+                "TARGET",
+                &dest.display().to_string(),
+                &ui::bytes(r.ciphertext_len),
+            );
+            ui::row("KEY", &label, "");
+            let tested = if cc.version == migrate::TESTED_VERSION {
+                "tested version"
+            } else {
+                "NOT the tested version (1.11)"
+            };
+            ui::row(
+                "CCRYPT",
+                &format!("{} {}", cc.path.display(), cc.version),
+                tested,
+            );
+            ui::row(
+                "STEP 1",
+                "old stream recovered",
+                &format!(
+                    "{}, sha256 {}",
+                    ui::bytes(r.plaintext.bytes),
+                    r.plaintext.hex()
+                ),
+            );
+            ui::row(
+                "STEP 2",
+                "new file authenticated",
+                "decrypted again from disk",
+            );
+            ui::row("STEP 3", "recovered bytes match", "published");
+            match r.expected_matched {
+                Some(true) => {
+                    ui::ok("content matches the SHA-256 you supplied: the old file was intact")
+                }
+                _ => ui::warn(
+                    "old file integrity: UNKNOWN. ccrypt has no authentication, so a damaged .cpt gives wrong \
+                     bytes without an error. Check the content, or rerun with --expect-sha256 if you have the hash",
+                ),
+            }
+            Ok(())
+        }
         Cmd::Doctor => {
             doctor();
             Ok(())
@@ -405,6 +536,23 @@ fn doctor() {
             "use --passphrase-file"
         },
     );
+    match migrate::find(None) {
+        Ok(cc) if cfg!(windows) => ui::row(
+            "CCRYPT",
+            &cc.version,
+            "found, but migration is not supported on Windows yet",
+        ),
+        Ok(cc) => ui::row(
+            "CCRYPT",
+            &format!("{} {}", cc.path.display(), cc.version),
+            if cc.version == migrate::TESTED_VERSION {
+                "migration ready (tested version)"
+            } else {
+                "migration ready; tested with 1.11"
+            },
+        ),
+        Err(_) => ui::row("CCRYPT", "not found", "only needed for `migrate`"),
+    }
     let left = txn::leftovers(Path::new("."));
     if left.is_empty() {
         ui::row("LEFTOVERS", "none in this folder", "");

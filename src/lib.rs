@@ -8,6 +8,7 @@ pub mod backend;
 pub mod error;
 pub mod inspect;
 pub mod keys;
+pub mod migrate;
 pub mod ops;
 pub mod txn;
 pub mod ui;
