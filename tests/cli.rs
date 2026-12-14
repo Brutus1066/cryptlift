@@ -73,7 +73,7 @@ fn full_cycle_with_keys() {
         ],
     );
     assert!(o.status.success(), "{}", text(&o));
-    assert!(text(&o).contains("decrypted again from disk"));
+    assert!(text(&o).contains("read back and decrypted before publishing"));
     let o = cl(&d, &["verify", "data.txt.age", "-i", "id.agekey"]);
     assert!(o.status.success(), "{}", text(&o));
     let o = cl(&d, &["inspect", "data.txt.age"]);
@@ -294,7 +294,7 @@ fn key_policy_messages() {
             "pass.txt",
         ],
     );
-    assert_eq!(o.status.code(), Some(2), "clap usage error");
+    assert_eq!(o.status.code(), Some(1), "usage errors are exit 1");
     // Work factor only with a passphrase, and in range.
     let o = cl(
         &d,
@@ -319,7 +319,7 @@ fn key_policy_messages() {
             "23",
         ],
     );
-    assert_eq!(o.status.code(), Some(2), "out of range");
+    assert_eq!(o.status.code(), Some(1), "out of range");
     assert!(!d.join("data.txt.age").exists());
 }
 
@@ -377,6 +377,9 @@ fn killed_mid_write_leaves_source_intact_and_no_output() {
     assert_eq!(leftovers(&d).len(), 1);
     let o = cl(&d, &["doctor"]);
     assert!(text(&o).contains("unfinished output"), "{}", text(&o));
+    // From elsewhere, given the folder.
+    let o = cl(d.parent().unwrap(), &["doctor", d.to_str().unwrap()]);
+    assert!(text(&o).contains("unfinished output"), "{}", text(&o));
 }
 
 #[test]
@@ -403,6 +406,120 @@ fn demo_runs_and_leaves_nothing() {
 fn no_command_without_a_terminal_prints_help() {
     let (_t, d) = setup();
     let o = cl(&d, &[]);
-    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(o.status.code(), Some(1));
     assert!(text(&o).contains("Usage"), "{}", text(&o));
+}
+
+#[test]
+fn exit_codes_for_usage_help_and_bad_input() {
+    let (_t, d) = setup();
+    assert_eq!(cl(&d, &["--help"]).status.code(), Some(0));
+    assert_eq!(cl(&d, &["--version"]).status.code(), Some(0));
+    assert_eq!(
+        cl(&d, &["encrypt", "data.txt", "--bogus"]).status.code(),
+        Some(1)
+    );
+    assert_eq!(
+        cl(&d, &["decrypt", "x.age"]).status.code(),
+        Some(1),
+        "no key given"
+    );
+    assert!(
+        cl(&d, &["encrypt", "data.txt", "-R", "rec.txt"])
+            .status
+            .success()
+    );
+    let o = cl(
+        &d,
+        &[
+            "verify",
+            "data.txt.age",
+            "-i",
+            "id.agekey",
+            "--expect-sha256",
+            &format!("{}a", "€".repeat(21)),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "no panic: {}", text(&o));
+    let o = cl(
+        &d,
+        &[
+            "decrypt",
+            "data.txt.age",
+            "-i",
+            "AGE-SECRET-KEY-PQ-1QQQSECRETVALUE",
+            "-o",
+            "x",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        !text(&o).contains("QQQSECRETVALUE"),
+        "secret echoed: {}",
+        text(&o)
+    );
+}
+
+#[test]
+fn utf16_passphrase_file_without_mark_is_refused() {
+    let (_t, d) = setup();
+    let mut b = Vec::new();
+    for u in "pass\r\n".encode_utf16() {
+        b.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(d.join("pw16.txt"), b).unwrap();
+    let o = cl(
+        &d,
+        &["encrypt", "data.txt", "--passphrase-file", "pw16.txt"],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(!d.join("data.txt.age").exists());
+}
+
+#[test]
+fn header_of_minimal_stanzas_is_handled_quickly() {
+    // Under the size limit, but made of the smallest legal stanzas: age 0.13.0 on its
+    // own needed 3.5 minutes for this. Plain and ASCII-armored with CRLF.
+    let (_t, d) = setup();
+    let mut h = b"age-encryption.org/v1\n".to_vec();
+    while h.len() < 250 * 1024 {
+        h.extend_from_slice(b"-> a\n\n");
+    }
+    h.extend_from_slice(b"--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+    h.extend_from_slice(&[0u8; 64]);
+    fs::write(d.join("short.age"), &h).unwrap();
+    let b64 = {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in h.chunks(3) {
+            let n = (c[0] as u32) << 16
+                | (*c.get(1).unwrap_or(&0) as u32) << 8
+                | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                if i <= c.len() {
+                    out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    };
+    let mut armored = String::from("-----BEGIN AGE ENCRYPTED FILE-----\r\n");
+    for line in b64.as_bytes().chunks(64) {
+        armored.push_str(std::str::from_utf8(line).unwrap());
+        armored.push_str("\r\n");
+    }
+    armored.push_str("-----END AGE ENCRYPTED FILE-----\r\n");
+    fs::write(d.join("short.armored.age"), armored).unwrap();
+    for f in ["short.age", "short.armored.age"] {
+        let start = Instant::now();
+        let o = cl(&d, &["verify", f, "-i", "id.agekey"]);
+        assert_eq!(o.status.code(), Some(2), "{f}: {}", text(&o));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{f}: {:?}",
+            start.elapsed()
+        );
+    }
 }

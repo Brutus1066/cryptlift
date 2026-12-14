@@ -11,4 +11,4 @@ First release.
   when finished; decrypted again first when a key for that is available.
 - `verify`, `inspect`, `keygen`, `recipient`, `doctor`, `demo` and a menu.
 - `migrate`: moves a ccrypt `.cpt` file to age on Linux and macOS, keeping the original.
-- Refuses age headers over 256 KiB, which could otherwise take minutes to parse.
+- Refuses age headers over 256 KiB and has age parse each header once; crafted headers could otherwise take minutes.

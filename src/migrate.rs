@@ -143,16 +143,15 @@ pub fn migrate(
         .map_err(|e| Error::io_path("start", &cc.path, e))?;
 
     // The key is a few bytes, far below any pipe buffer, so this cannot block.
+    let key_write;
     {
         let mut stdin = child.stdin.take().expect("piped stdin");
         let mut line = Zeroizing::new(Vec::with_capacity(k.len() + 1));
         line.extend_from_slice(k.as_bytes());
         line.push(b'\n');
-        if let Err(e) = stdin.write_all(&line) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::io("pass the key to ccrypt", e));
-        }
+        // If ccrypt exits before reading the key (bad file, wrong options), the write
+        // fails; its own exit status and message below explain why.
+        key_write = stdin.write_all(&line).err();
         // Dropping stdin closes the pipe: ccrypt sees end of input after the key.
     }
     let stderr = child.stderr.take().expect("piped stderr");
@@ -190,13 +189,16 @@ pub fn migrate(
         let first = err_text.lines().next().unwrap_or("").trim();
         return Err(match status.code() {
             Some(4) => Error::Decrypt(format!(
-                "ccrypt says the key does not match this .cpt file ({first}); nothing was written"
+                "ccrypt says the key does not match, or this is not a ccrypt file ({first}); nothing was written"
             )),
             code => Error::Refused(format!(
                 "ccrypt failed (exit {}): {first}; nothing was published",
                 code.map_or("by signal".into(), |c| c.to_string())
             )),
         });
+    }
+    if let Some(e) = key_write {
+        return Err(Error::io("pass the key to ccrypt", e));
     }
     txn::check_unchanged(src, stamp, stamp.len)?;
     let ciphertext_len = out
@@ -207,7 +209,7 @@ pub fn migrate(
     ops::self_check(&mut out, check, plaintext, cancel)?;
     let expected_matched = match expect {
         Some(h) if h != plaintext.sha256 => {
-            return Err(Error::Refused(format!(
+            return Err(Error::Decrypt(format!(
                 "the recovered content's SHA-256 ({}) is not the expected one; nothing was published. \
                  The .cpt file may be damaged, or this is not the file you meant",
                 plaintext.hex()

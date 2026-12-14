@@ -4,7 +4,6 @@ mod menu;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -98,8 +97,12 @@ enum Cmd {
         #[arg(long = "expect-sha256", value_name = "HEX")]
         expect_sha256: Option<String>,
     },
-    /// Show what this build and platform support
-    Doctor,
+    /// Show what this build and platform support, and unfinished files left in a folder
+    Doctor {
+        /// Folder to look in for unfinished `.cryptlift-*.partial` files
+        #[arg(default_value = ".")]
+        folder: PathBuf,
+    },
     /// A full round with made-up data in a temporary folder
     Demo,
 }
@@ -136,7 +139,16 @@ struct DecArgs {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    install_ctrl_c();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            // Help and --version are not errors; every usage mistake is exit 1, so
+            // exit 2 keeps meaning "could not decrypt or verify".
+            return ExitCode::from(if e.use_stderr() { 1 } else { 0 });
+        }
+    };
     match cli.cmd {
         Some(cmd) => ExitCode::from(report(run(cmd))),
         None if std::io::stdin().is_terminal() => {
@@ -151,7 +163,7 @@ fn main() -> ExitCode {
         }
         None => {
             let _ = Cli::command().print_help();
-            ExitCode::from(2)
+            ExitCode::from(1)
         }
     }
 }
@@ -169,28 +181,39 @@ fn report(result: Result<()>) -> u8 {
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static WORKING: AtomicBool = AtomicBool::new(false);
-static HANDLER: Once = Once::new();
 
-/// Marks a cancellable operation. While one is alive, Ctrl-C sets the flag and the
-/// operation removes its unfinished output; otherwise (at the menu) it exits.
+/// Ctrl-C during an operation asks it to stop: it removes its unfinished output and
+/// exits 130. A second Ctrl-C, or one at a prompt or the menu, exits at once with 130
+/// (an unfinished `.cryptlift-*.partial` file may then stay; `doctor` lists it).
+fn install_ctrl_c() {
+    let _ = ctrlc::set_handler(|| {
+        if WORKING.load(Ordering::SeqCst) && !CANCEL.swap(true, Ordering::SeqCst) {
+            anstream::eprintln!("\n  cancelling... (Ctrl-C again to stop at once)");
+            return;
+        }
+        restore_echo();
+        std::process::exit(cryptlift::error::EXIT_CANCELLED);
+    });
+}
+
+/// A passphrase prompt turns terminal echo off; leaving mid-prompt must turn it back on.
+fn restore_echo() {
+    #[cfg(unix)]
+    if let Ok(tty) = std::fs::File::open("/dev/tty") {
+        let _ = std::process::Command::new("stty")
+            .arg("echo")
+            .stdin(tty)
+            .status();
+    }
+}
+
+/// Marks a cancellable operation (start it after any passphrase prompt).
 struct Cancellable;
 
 impl Cancellable {
-    /// Call after any passphrase prompt.
     fn start() -> Self {
         CANCEL.store(false, Ordering::SeqCst);
         WORKING.store(true, Ordering::SeqCst);
-        // Only one handler can ever be installed. If that fails, Ctrl-C kills the
-        // process; the temporary file is then left behind and `doctor` lists it.
-        HANDLER.call_once(|| {
-            let _ = ctrlc::set_handler(|| {
-                if WORKING.load(Ordering::SeqCst) {
-                    CANCEL.store(true, Ordering::SeqCst);
-                } else {
-                    std::process::exit(cryptlift::error::EXIT_CANCELLED);
-                }
-            });
-        });
         Cancellable
     }
 }
@@ -316,7 +339,7 @@ fn run(cmd: Cmd) -> Result<()> {
                 &format!("sha256 {}", r.plaintext.hex()),
             );
             if r.self_checked {
-                ui::ok("decrypted again from disk before publishing: same bytes");
+                ui::ok("new file read back and decrypted before publishing: same bytes");
             } else {
                 ui::ok("written and published");
                 ui::warn(
@@ -533,7 +556,7 @@ fn run(cmd: Cmd) -> Result<()> {
             ui::row(
                 "STEP 2",
                 "new file authenticated",
-                "decrypted again from disk",
+                "read back and decrypted",
             );
             ui::row("STEP 3", "recovered bytes match", "published");
             match r.expected_matched {
@@ -547,15 +570,15 @@ fn run(cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Doctor => {
-            doctor();
+        Cmd::Doctor { folder } => {
+            doctor(&folder);
             Ok(())
         }
         Cmd::Demo => demo::run(&now()),
     }
 }
 
-fn doctor() {
+fn doctor(folder: &Path) {
     ui::title("DOCTOR", "");
     ui::row("VERSION", env!("CARGO_PKG_VERSION"), "");
     ui::row(
@@ -605,9 +628,9 @@ fn doctor() {
         ),
         Err(_) => ui::row("CCRYPT", "not found", "only needed for `migrate`"),
     }
-    let left = txn::leftovers(Path::new("."));
+    let left = txn::leftovers(folder);
     if left.is_empty() {
-        ui::row("LEFTOVERS", "none in this folder", "");
+        ui::row("LEFTOVERS", &format!("none in {}", folder.display()), "");
     } else {
         for p in left {
             ui::warn(&format!(

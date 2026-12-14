@@ -121,8 +121,12 @@ fn read_small_text(path: &Path, limit: u64) -> Result<Zeroizing<String>> {
             limit
         )));
     }
-    decode_text(&buf)
-        .ok_or_else(|| Error::Usage(format!("{} is not UTF-8 or UTF-16 text", path.display())))
+    decode_text(&buf).ok_or_else(|| {
+        Error::Usage(format!(
+            "{} is not UTF-8 text or UTF-16 with a byte-order mark; save it as UTF-8",
+            path.display()
+        ))
+    })
 }
 
 /// Decodes a key file, removing a byte-order mark. Windows PowerShell 5.1 writes
@@ -145,6 +149,11 @@ fn decode_text(bytes: &[u8]) -> Option<Zeroizing<String>> {
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
         _ => {
             let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+            // NUL bytes: most likely UTF-16 without a byte-order mark. Read as UTF-8
+            // they would become part of a passphrase nobody can type.
+            if body.contains(&0) {
+                return None;
+            }
             let s = std::str::from_utf8(body).ok()?;
             Some(Zeroizing::new(s.to_owned()))
         }
@@ -372,6 +381,14 @@ mod tests {
             "lone surrogate"
         );
         assert!(decode_text(&[0x80, 0x81]).is_none(), "not UTF-8");
+        let mut no_bom = Vec::new();
+        for u in "pass\r\n".encode_utf16() {
+            no_bom.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(
+            decode_text(&no_bom).is_none(),
+            "UTF-16 without a mark is refused"
+        );
     }
 
     #[test]

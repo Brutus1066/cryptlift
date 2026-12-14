@@ -59,16 +59,16 @@ Give other people the line in `recipients.txt`. Keep `identity.agekey` secret, a
 | `keygen -o FILE` | A new post-quantum identity |
 | `recipient IDENTITY` | Its public recipient |
 | `migrate FILE.cpt` | ccrypt to age (Linux and macOS) |
-| `doctor` | What this build and platform support |
+| `doctor [FOLDER]` | What this build and platform support; unfinished files left in a folder |
 | `demo` | A full round with made-up data |
 
-`-o` chooses the output name. Exit codes: `0` done, `1` error or refused, `2` could not decrypt or failed authentication, `130` cancelled.
+`-o` chooses the output name. Exit codes: `0` done, `1` error, refused or wrong usage, `2` could not decrypt, failed authentication or not the expected SHA-256, `130` cancelled. Ctrl-C stops cleanly and removes the unfinished output; a second Ctrl-C stops at once.
 
 ## How your files are protected
 
 - **Nothing is replaced.** An existing destination is refused, including links, and the final rename cannot replace a file that appeared in the meantime.
-- **No half-finished output.** Work goes to a private `.cryptlift-*.partial` file in the same folder and gets its real name only after everything succeeded. A damaged or changed input leaves no plaintext behind. If the process is killed, the partial file stays (it may hold plaintext while decrypting); `cryptlift doctor` lists it.
-- **Checked before published.** With a passphrase, or with `--check-identity`, the new file is decrypted again from disk and must give the same bytes.
+- **No half-finished output.** Work goes to a `.cryptlift-*.partial` file in the same folder and gets its real name only after everything succeeded. A damaged or changed input leaves no plaintext behind. On Linux and macOS the partial file is readable only by you; on Windows it has the folder's usual permissions, so decrypt into a folder only you can read. If the process is killed, the partial file stays (it may hold plaintext while decrypting); `cryptlift doctor <folder>` lists it.
+- **Checked before published.** With a passphrase, or with `--check-identity`, the new file is read back, decrypted again and must give the same bytes.
 - **Sources are only read.** Nothing is deleted, ever.
 - **Secrets stay out of sight.** Passphrases are never taken from the command line or the environment.
 
@@ -92,9 +92,9 @@ It protects the contents of a file at rest or in transit against someone who get
 ## Details
 
 - **Passphrase strength.** scrypt work factor 18 (256 MiB), the same as age, so files open anywhere. `--work-factor 19` to `22` makes guessing slower and opening needs more memory (22 = 4 GiB).
-- **Large headers are refused.** The `age` library's header parsing slows down sharply with size (measured: 1 MiB took 11 s, 2 MiB 44 s; [reported upstream](https://github.com/str4d/rage/issues/368)). CryptLift refuses headers over 256 KiB, which still allows about 140 recipients.
+- **Slow headers are avoided.** The `age` library re-parses a header after every line it reads, so a crafted header can take minutes (measured: 256 KiB of minimal stanzas took 3.5 minutes; [reported upstream](https://github.com/str4d/rage/issues/368)). CryptLift checks the header with its own bounded scanner, refuses headers over 256 KiB (still about 140 recipients), and hands `age` the whole header in one read so it is parsed once.
 - **Speed and memory** (a 2 GiB file on the development PC): 6.8 s to encrypt and check, 6.8 s to decrypt, 5.5 MiB peak memory.
-- **Key files** in UTF-8 or UTF-16, with or without a byte-order mark, so files written by Windows PowerShell work.
+- **Key and passphrase files** in UTF-8 (with or without a byte-order mark) or UTF-16 with a byte-order mark, so files written by Windows PowerShell work. Text with NUL bytes, such as UTF-16 without a mark, is refused rather than read wrongly.
 - **Not supported:** folders, tar archives, SSH or classic X25519 recipients for new files, plugin and hardware keys, passphrase-protected identity files.
 
 ## Tests

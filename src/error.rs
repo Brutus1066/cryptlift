@@ -44,8 +44,25 @@ impl Error {
     }
 
     pub fn io_path(verb: &str, path: &Path, source: io::Error) -> Self {
-        Error::io(format!("{verb} {}", path.display()), source)
+        Error::io(format!("{verb} {}", shown(path)), source)
     }
+}
+
+/// A path for messages. A secret key pasted where a file name was expected is
+/// never repeated back.
+pub fn shown(path: &Path) -> String {
+    let s = path.display().to_string();
+    if looks_like_secret_key(&s) {
+        "(a secret key, given where a file name was expected)".into()
+    } else {
+        s
+    }
+}
+
+pub fn looks_like_secret_key(s: &str) -> bool {
+    s.trim_start()
+        .to_ascii_uppercase()
+        .starts_with("AGE-SECRET-KEY-")
 }
 
 impl fmt::Display for Error {
@@ -61,3 +78,24 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_keys_are_not_echoed_as_paths() {
+        let e = Error::io_path(
+            "open",
+            Path::new("AGE-SECRET-KEY-PQ-1QQQSECRET"),
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        assert!(!e.to_string().contains("QQQSECRET"), "{e}");
+        let e = Error::io_path(
+            "open",
+            Path::new("a.txt"),
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        assert!(e.to_string().contains("a.txt"));
+    }
+}

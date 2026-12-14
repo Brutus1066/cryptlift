@@ -48,12 +48,23 @@ fn clean_path(raw: &str, home: Option<&str>) -> String {
     }
 }
 
-/// A path the user must give; `None` when left empty.
+/// A path the user must give; `None` when left empty or refused.
 fn path(ask: &mut Ask, prompt: &str) -> Option<String> {
+    optional_path(ask, prompt)?
+}
+
+/// A path that may be left empty: `Some(None)`. `None` stops the whole action, at the
+/// end of input or when a secret key is pasted in place of a file name (it must
+/// never reach the command line or an error message).
+fn optional_path(ask: &mut Ask, prompt: &str) -> Option<Option<String>> {
     let raw = ask(prompt)?;
+    if cryptlift::error::looks_like_secret_key(&raw) {
+        ui::warn("that is a secret key itself; give the name of the file that holds it");
+        return None;
+    }
     let home = std::env::var("HOME").ok();
     let p = clean_path(&raw, home.as_deref());
-    (!p.is_empty()).then_some(p)
+    Some((!p.is_empty()).then_some(p))
 }
 
 /// The key a new file is encrypted to.
@@ -73,7 +84,7 @@ fn encryption_key(ask: &mut Ask, args: &mut Vec<String>, must_check: bool) -> Op
             } else {
                 "identity file to check the new file with (Enter to skip) >"
             };
-            match path(ask, prompt) {
+            match optional_path(ask, prompt)? {
                 Some(id) => args.push(format!("--check-identity={id}")),
                 None if must_check => return None,
                 None => {}
@@ -85,7 +96,7 @@ fn encryption_key(ask: &mut Ask, args: &mut Vec<String>, must_check: bool) -> Op
 }
 
 fn decryption_key(ask: &mut Ask, args: &mut Vec<String>) -> Option<()> {
-    match path(ask, "identity file (Enter for a passphrase) >") {
+    match optional_path(ask, "identity file (Enter for a passphrase) >")? {
         Some(id) => args.push(format!("--identity={id}")),
         None => args.push("--passphrase".into()),
     }
@@ -226,6 +237,16 @@ mod tests {
         );
         assert!(build(5, &["9"]).is_none());
         assert!(build(2, &[]).is_none(), "end of input");
+        assert!(
+            build(2, &["a.age", "AGE-SECRET-KEY-PQ-1QQQ"]).is_none(),
+            "pasted secret key"
+        );
+        for answers in [
+            &["a.txt", "2", "AGE-SECRET-KEY-PQ-1QQQ", ""][..],
+            &["a.txt", "2", "rec.txt", "age-secret-key-pq-1qqq"][..],
+        ] {
+            assert!(build(1, answers).is_none(), "{answers:?}");
+        }
     }
 
     #[test]

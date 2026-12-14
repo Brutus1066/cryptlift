@@ -307,7 +307,7 @@ mod unix {
                     &sha256(&data),
                 ],
             );
-            assert_eq!(o.status.code(), Some(1), "{f}: {}", text(&o));
+            assert_eq!(o.status.code(), Some(2), "{f}: {}", text(&o));
             assert!(text(&o).contains("not the expected one"));
             assert!(!l.d.join(&out).exists());
         }
@@ -367,6 +367,9 @@ mod unix {
             ],
         );
         assert_eq!(o.status.code(), Some(1));
+        let not_cc = l.d.join("not-ccrypt");
+        fs::write(&not_cc, "#!/bin/sh\necho 'something else 2.0'\n").unwrap();
+        fs::set_permissions(&not_cc, fs::Permissions::from_mode(0o755)).unwrap();
         let o = cl(
             &l.d,
             &[
@@ -379,7 +382,7 @@ mod unix {
                 "--ccrypt-key-file",
                 "old.key",
                 "--ccrypt",
-                "/bin/true",
+                not_cc.to_str().unwrap(),
             ],
         );
         assert_eq!(o.status.code(), Some(1), "{}", text(&o));

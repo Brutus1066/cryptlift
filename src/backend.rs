@@ -4,7 +4,7 @@
 //! SHA-256 on the way through, and maps age's errors to messages. No cryptography
 //! is implemented here.
 
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::iter;
 
 use age::armor::ArmoredReader;
@@ -107,16 +107,62 @@ pub fn encrypt<R: Read, W: Write>(
     ))
 }
 
+/// Hands age the whole header in a single `read_until` call.
+///
+/// age 0.13.0 re-parses the header it has read so far after every line, so its time
+/// grows with lines x bytes: measured, a 64 KiB header of minimal two-line stanzas
+/// took 11 s and 256 KiB took 3.5 minutes, while long-line headers of the same size
+/// were fast. Given the whole header at once (its length is known from
+/// `inspect::scan`), age parses it once. Everything after the header passes through.
+struct WholeHeader<R> {
+    inner: R,
+    header_len: Option<u64>,
+}
+
+impl<R: BufRead> Read for WholeHeader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: BufRead> BufRead for WholeHeader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.inner.consume(n)
+    }
+
+    fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
+        match self.header_len.take() {
+            Some(n) => (&mut self.inner).take(n).read_to_end(buf),
+            None => self.inner.read_until(byte, buf),
+        }
+    }
+}
+
 /// Decrypts an age file (binary or ASCII-armored) into `output`. Every chunk is
 /// authenticated by age; an error at any point, including a cut-short file, means the
 /// output must be thrown away.
-pub fn decrypt<R: BufRead, W: Write>(
+///
+/// The header is first checked with the bounded scanner on this same input (so it
+/// cannot be swapped between check and use), then the input is rewound for age.
+pub fn decrypt<R: BufRead + Seek, W: Write>(
     key: &DecKey,
-    input: R,
+    mut input: R,
     mut output: W,
     cancel: Cancel,
 ) -> Result<(Summary, W)> {
-    let d = Decryptor::new_buffered(ArmoredReader::new(input)).map_err(header_error)?;
+    let header = crate::inspect::scan(&mut input)?;
+    input
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| Error::io("read the encrypted file", e))?;
+    let whole = WholeHeader {
+        inner: ArmoredReader::new(input),
+        header_len: Some(header.header_len),
+    };
+    let d = Decryptor::new_buffered(whole).map_err(header_error)?;
     let mut reader = match key {
         DecKey::Passphrase(p) => {
             if !d.is_scrypt() {
@@ -347,6 +393,22 @@ mod tests {
             let (_, pt) = decrypt(&dk, Cursor::new(ct.clone()), Vec::new(), &never).unwrap();
             assert_eq!(pt, b"shared");
         }
+    }
+
+    #[test]
+    fn minimal_stanza_header_is_parsed_once() {
+        // 256 KiB of the smallest legal stanzas: age alone needed 3.5 minutes.
+        let mut h = b"age-encryption.org/v1\n".to_vec();
+        while h.len() < crate::inspect::HEADER_LIMIT - 100 {
+            h.extend_from_slice(b"-> a\n\n");
+        }
+        h.extend_from_slice(b"--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+        h.extend_from_slice(&[0u8; 64]);
+        let (_, dk) = pq_pair();
+        let t = std::time::Instant::now();
+        let e = decrypt(&dk, Cursor::new(h), Vec::new(), &never).unwrap_err();
+        assert!(t.elapsed().as_secs() < 3, "{:?}", t.elapsed());
+        assert_eq!(e.exit_code(), crate::error::EXIT_DECRYPT, "{e}");
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub fn ensure_absent(dest: &Path) -> Result<()> {
     match fs::symlink_metadata(dest) {
         Ok(_) => Err(Error::Refused(format!(
             "{} already exists. CryptLift never overwrites; pick another name with -o or move the old file yourself",
-            dest.display()
+            crate::error::shown(dest)
         ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io_path("check", dest, e)),

@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use crate::backend::{self, Cancel, DecKey, EncKey, Summary};
 use crate::error::{Error, Result};
-use crate::inspect;
 use crate::keys;
 use crate::txn::{self, Output};
 
@@ -41,7 +40,7 @@ pub struct EncryptReport {
 }
 
 /// Encrypts `src` to a new file `dest`. With `check`, the new file is decrypted
-/// again (from disk) and must give back exactly the same bytes before it is
+/// again (read back from the new file) and must give back exactly the same bytes before it is
 /// published.
 pub fn encrypt_file(
     src: &Path,
@@ -83,7 +82,7 @@ pub fn encrypt_file(
     })
 }
 
-/// Decrypts the unpublished output again from disk and requires exactly the same
+/// Decrypts the unpublished output again, read back from the file, and requires exactly the same
 /// plaintext (size and SHA-256). Any failure means nothing may be published.
 pub(crate) fn self_check(
     out: &mut Output,
@@ -113,7 +112,6 @@ pub(crate) fn self_check(
 /// Decrypts `src` to a new file `dest`. The plaintext stays in a private temporary
 /// file until the whole stream, including the final chunk, has authenticated.
 pub fn decrypt_file(src: &Path, dest: &Path, key: &DecKey, cancel: Cancel) -> Result<Summary> {
-    inspect::precheck(src)?;
     let (source, stamp) = txn::open_source(src)?;
     let src_len = stamp.len;
     let mut out = Output::create(dest)?;
@@ -134,7 +132,6 @@ pub fn decrypt_file(src: &Path, dest: &Path, key: &DecKey, cancel: Cancel) -> Re
 
 /// Decrypts to nowhere: proves the key works and every chunk authenticates.
 pub fn verify_file(src: &Path, key: &DecKey, cancel: Cancel) -> Result<Summary> {
-    inspect::precheck(src)?;
     let (source, _) = txn::open_source(src)?;
     Ok(backend::decrypt(
         key,
@@ -160,7 +157,7 @@ pub fn keygen(dest: &Path, now_rfc3339: &str) -> Result<String> {
 pub fn parse_sha256(s: &str) -> Result<[u8; 32]> {
     let s = s.trim();
     let bad = || Error::Usage(format!("{s} is not a SHA-256 (64 hex digits)"));
-    if s.len() != 64 {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bad());
     }
     let mut out = [0u8; 32];
@@ -317,5 +314,7 @@ mod tests {
         assert!(parse_sha256(&"ab".repeat(32)).is_ok());
         assert!(parse_sha256("abc").is_err());
         assert!(parse_sha256(&"zz".repeat(32)).is_err());
+        // 64 bytes but not ASCII: must be an error, not a panic.
+        assert!(parse_sha256(&format!("{}a", "€".repeat(21))).is_err());
     }
 }
