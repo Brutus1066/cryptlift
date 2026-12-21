@@ -523,3 +523,209 @@ fn header_of_minimal_stanzas_is_handled_quickly() {
         );
     }
 }
+
+#[test]
+fn a_hostile_header_cannot_write_to_the_terminal() {
+    let (_t, d) = setup();
+    let mac = "--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n0123456789abcdef0123456789abcdef";
+    for stanza in [
+        "\u{1b}]0;owned\u{7}\u{1b}[2J",
+        "X25519 \u{1b}[31m",
+        "\u{202e}live",
+        "X25519  two-spaces",
+        "X25519 cr\r",
+    ] {
+        let file = format!("age-encryption.org/v1\n-> {stanza}\n{mac}");
+        fs::write(d.join("evil.age"), file).unwrap();
+        let o = cl(&d, &["inspect", "evil.age"]);
+        assert_eq!(o.status.code(), Some(2), "{stanza:?}: {}", text(&o));
+        assert!(!text(&o).contains(['\u{1b}', '\u{202e}']), "{stanza:?}");
+    }
+}
+
+#[test]
+fn inspect_stays_short_whatever_the_header_says() {
+    let (_t, d) = setup();
+    let mut file = String::from("age-encryption.org/v1\n");
+    for i in 0..5000 {
+        file += &format!("-> kind{i}\n\n");
+    }
+    file += &format!(
+        "-> {}\n\n--- {}\n0123456789",
+        "a".repeat(9000),
+        "A".repeat(43)
+    );
+    fs::write(d.join("many.age"), file).unwrap();
+    let o = cl(&d, &["inspect", "many.age"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).lines().count() < 80,
+        "{}",
+        text(&o).lines().count()
+    );
+    assert!(text(&o).lines().all(|l| l.len() < 200));
+}
+
+#[test]
+fn protected_identity_full_cycle() {
+    let (_t, d) = setup();
+    let keygen = [
+        "keygen",
+        "-o",
+        "safe.agekey",
+        "--passphrase-file",
+        "pass.txt",
+    ];
+    let o = cl(&d, &keygen);
+    assert!(o.status.success(), "{}", text(&o));
+    let file = fs::read(d.join("safe.agekey")).unwrap();
+    assert!(!String::from_utf8_lossy(&file).contains("AGE-SECRET-KEY"));
+
+    let unlock = ["--identity-passphrase-file", "pass.txt"];
+    let with = |args: &[&str]| cl(&d, &[args, &unlock[..]].concat());
+    let o = with(&["recipient", "safe.agekey"]);
+    assert!(o.status.success(), "{}", text(&o));
+    fs::write(d.join("safe.txt"), &o.stdout).unwrap();
+    let o = with(&[
+        "encrypt",
+        "data.txt",
+        "-R",
+        "safe.txt",
+        "--check-identity",
+        "safe.agekey",
+    ]);
+    assert!(text(&o).contains("read back and decrypted"), "{}", text(&o));
+    let o = with(&["verify", "data.txt.age", "-i", "safe.agekey"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = with(&[
+        "decrypt",
+        "data.txt.age",
+        "-i",
+        "safe.agekey",
+        "-o",
+        "back.txt",
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        fs::read(d.join("back.txt")).unwrap(),
+        fs::read(d.join("data.txt")).unwrap()
+    );
+
+    // No passphrase, the wrong one, and one that nothing needs.
+    let o = cl(&d, &["verify", "data.txt.age", "-i", "safe.agekey"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        text(&o).contains("use --identity-passphrase-file"),
+        "{}",
+        text(&o)
+    );
+    fs::write(d.join("wrong.txt"), "something else entirely\n").unwrap();
+    let wrong = ["--identity-passphrase-file", "wrong.txt"];
+    let o = cl(
+        &d,
+        &[&["verify", "data.txt.age", "-i", "safe.agekey"], &wrong[..]].concat(),
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(
+        text(&o).contains("identity file safe.agekey: wrong passphrase"),
+        "{}",
+        text(&o)
+    );
+    for args in [
+        &["recipient", "id.agekey"][..],
+        &["encrypt", "data.txt", "-o", "x.age", "-R", "rec.txt"][..],
+        &[
+            "encrypt",
+            "data.txt",
+            "-o",
+            "x.age",
+            "--passphrase-file",
+            "pass.txt",
+        ][..],
+        &["verify", "data.txt.age", "--passphrase-file", "pass.txt"][..],
+    ] {
+        let o = with(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(
+            text(&o).contains("no identity file here is protected"),
+            "{}",
+            text(&o)
+        );
+    }
+    assert!(!d.join("x.age").exists());
+    assert!(leftovers(&d).is_empty());
+}
+
+#[test]
+fn a_short_passphrase_gets_a_note() {
+    let (_t, d) = setup();
+    fs::write(d.join("short.txt"), "hunter2\n").unwrap();
+    let o = cl(
+        &d,
+        &["encrypt", "data.txt", "--passphrase-file", "short.txt"],
+    );
+    assert!(
+        o.status.success() && text(&o).contains("is short"),
+        "{}",
+        text(&o)
+    );
+    let o = cl(
+        &d,
+        &[
+            "encrypt",
+            "data.txt",
+            "-o",
+            "b",
+            "--passphrase-file",
+            "pass.txt",
+        ],
+    );
+    assert!(
+        o.status.success() && !text(&o).contains("is short"),
+        "{}",
+        text(&o)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_passphrase_file_others_can_read_gets_a_note() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, d) = setup();
+    for (mode, noted) in [(0o644, true), (0o600, false)] {
+        fs::set_permissions(d.join("pass.txt"), fs::Permissions::from_mode(mode)).unwrap();
+        let out = format!("{mode}.age");
+        let o = cl(
+            &d,
+            &[
+                "encrypt",
+                "data.txt",
+                "-o",
+                &out,
+                "--passphrase-file",
+                "pass.txt",
+            ],
+        );
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(
+            text(&o).contains("read by other users"),
+            noted,
+            "{}",
+            text(&o)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn odd_file_names_are_shown_harmlessly() {
+    let (_t, d) = setup();
+    let odd = "a\u{1b}[2J\nb\u{202e}.txt";
+    fs::copy(d.join("data.txt"), d.join(odd)).unwrap();
+    let encrypt = ["encrypt", odd, "-R", "rec.txt"];
+    for ok in [true, false] {
+        let o = cl(&d, &encrypt); // the second time: already exists
+        assert_eq!(o.status.success(), ok);
+        assert!(!text(&o).contains(['\u{1b}', '\u{202e}']), "{:?}", text(&o));
+    }
+}

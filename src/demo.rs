@@ -2,6 +2,7 @@
 //! removed afterwards. Uses the same functions as the real commands.
 
 use std::fs;
+use std::path::Path;
 
 use cryptlift::backend::{DecKey, EncKey};
 use cryptlift::error::{Error, Result};
@@ -17,12 +18,15 @@ pub fn run(now: &str) -> Result<()> {
     let sealed = d.join("report.txt.age");
     let never = || false;
 
-    let public = ops::keygen(&identity, now)?;
+    let public = ops::keygen(&identity, now, None)?;
     let data = SAMPLE.repeat(2000);
     fs::write(&source, &data).map_err(|e| Error::io_path("write", &source, e))?;
 
     let ek = EncKey::Recipients(vec![keys::parse_recipient(&public).map_err(Error::Usage)?]);
-    let dk = DecKey::Identities(keys::load_identities(std::slice::from_ref(&identity))?.list);
+    let no_passphrase = &mut |_: &Path| Err(Error::Usage("the demo key has no passphrase".into()));
+    let dk = DecKey::Identities(
+        keys::load_identities(std::slice::from_ref(&identity), no_passphrase)?.list,
+    );
 
     ui::title(
         "DEMO",

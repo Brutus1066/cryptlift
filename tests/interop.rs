@@ -264,6 +264,87 @@ fn passphrase_files_work_both_ways_with_go_age() {
 }
 
 #[test]
+fn protected_identities_work_both_ways_with_go_age() {
+    let Some(ad) = tool_dir("CRYPTLIFT_AGE_DIR") else {
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let at = |name: &str| t.path().join(name);
+    let pass = "synthetic test passphrase 51c9";
+    fs::write(at("pass"), format!("{pass}\n")).unwrap();
+    fs::write(at("src"), b"identity interop\n").unwrap();
+    let path = std::env::join_paths(std::iter::once(ad.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let batch = |args: &[&dyn AsRef<std::ffi::OsStr>]| {
+        let mut c = Command::new(exe(&ad, "age"));
+        c.env("PATH", &path).env("AGE_PASSPHRASE", pass);
+        for a in args {
+            c.arg(a);
+        }
+        run(&mut c);
+    };
+    let recipient = |id: &Path| {
+        let unlock: &dyn AsRef<std::ffi::OsStr> = &"--identity-passphrase-file";
+        let o = run(&mut cl(&[&"recipient", &id, unlock, &at("pass")]));
+        String::from_utf8(o.stdout).unwrap().trim().to_owned()
+    };
+
+    // Made by CryptLift: Go age opens it, and the key inside is the one we printed.
+    let ours = at("ours");
+    run(&mut cl(&[
+        &"keygen",
+        &"-o",
+        &ours,
+        &"--passphrase-file",
+        &at("pass"),
+    ]));
+    let public = recipient(&ours);
+    batch(&[&"-d", &"-j", &"batchpass", &"-o", &at("ours.plain"), &ours]);
+    batch(&[&"-r", &public, &"-o", &at("a.age"), &at("src")]);
+    batch(&[
+        &"-d",
+        &"-i",
+        &at("ours.plain"),
+        &"-o",
+        &at("a.out"),
+        &at("a.age"),
+    ]);
+    assert_eq!(fs::read(at("a.out")).unwrap(), b"identity interop\n");
+
+    // Made by Go age, binary and armored: CryptLift uses it.
+    run(Command::new(exe(&ad, "age-keygen"))
+        .args(["-pq", "-o"])
+        .arg(at("go.plain")));
+    for (name, armor) in [("go.bin", false), ("go.asc", true)] {
+        let id = at(name);
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"-e", &"-j", &"batchpass", &"-o", &id];
+        if armor {
+            args.push(&"-a");
+        }
+        let plain = at("go.plain");
+        args.push(&plain);
+        batch(&args);
+        let enc = at(&format!("{name}.age"));
+        batch(&[&"-r", &recipient(&id), &"-o", &enc, &at("src")]);
+        let out = at(&format!("{name}.out"));
+        run(&mut cl(&[
+            &"decrypt",
+            &enc,
+            &"-i",
+            &id,
+            &"--identity-passphrase-file",
+            &at("pass"),
+            &"-o",
+            &out,
+        ]));
+        assert_eq!(fs::read(&out).unwrap(), b"identity interop\n", "{name}");
+    }
+}
+
+#[test]
 fn classic_keys_decrypt_but_are_never_encrypted_to() {
     let Some(ad) = tool_dir("CRYPTLIFT_AGE_DIR") else {
         return;

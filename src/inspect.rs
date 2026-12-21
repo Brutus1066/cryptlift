@@ -137,9 +137,17 @@ fn scan_v1<R: BufRead>(r: &mut R, armored: bool) -> Result<Header> {
             continue;
         }
         if let Some(rest) = line.strip_prefix(b"-> ") {
-            let text = std::str::from_utf8(rest).map_err(|_| not_age())?;
-            let tag = text.split_ascii_whitespace().next().ok_or_else(not_age)?;
-            tags.push(tag.to_owned());
+            // The age format: words of visible ASCII, one space between them. Anything
+            // else is damage, or an attempt to write to the terminal through `inspect`.
+            let text = rest.strip_suffix(b"\n").unwrap_or(rest);
+            let mut words = text.split(|b| *b == b' ');
+            if !words
+                .clone()
+                .all(|w| !w.is_empty() && w.iter().all(u8::is_ascii_graphic))
+            {
+                return Err(not_age());
+            }
+            tags.push(String::from_utf8_lossy(words.next().unwrap_or_default()).into_owned());
         } else if line.starts_with(b"--- ") {
             if tags.is_empty() {
                 return Err(not_age());

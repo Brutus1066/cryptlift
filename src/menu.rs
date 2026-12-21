@@ -127,6 +127,11 @@ fn arguments(choice: usize, ask: &mut Ask) -> Option<Vec<String>> {
             let out = path(ask, "new identity file (Enter for identity.agekey) >")
                 .unwrap_or_else(|| "identity.agekey".into());
             args.extend(["keygen".into(), format!("--output={out}")]);
+            match ask("protect it with a passphrase? [y/N] >")?.as_str() {
+                "y" | "Y" | "yes" => args.push("--passphrase".into()),
+                "" | "n" | "N" | "no" => {}
+                _ => return None,
+            }
         }
         4 => {
             let file = path(ask, "ccrypt file (.cpt) >")?;
@@ -206,13 +211,14 @@ mod tests {
 
     #[test]
     fn every_path_through_the_menu_parses_as_a_command() {
-        let cases: [(usize, &[&str]); 10] = [
+        let cases: [(usize, &[&str]); 11] = [
             (1, &["a.txt", "1", ""]),
             (1, &["a.txt", "2", "rec.txt", "id.agekey", "out.age"]),
             (1, &["-odd name", "2", "age1pq1abc", "", ""]),
             (2, &["a.age", "id.agekey", ""]),
             (2, &["a.age", "", "-out"]),
-            (3, &[""]),
+            (3, &["", ""]),
+            (3, &["my.agekey", "y"]),
             (4, &["a.cpt", "1", ""]),
             (4, &["a.cpt", "2", "rec.txt", "id.agekey", "a"]),
             (5, &["1", "a.age", ""]),
@@ -236,6 +242,10 @@ mod tests {
             "migration needs a check identity"
         );
         assert!(build(5, &["9"]).is_none());
+        assert!(
+            build(3, &["", "maybe"]).is_none(),
+            "an unclear answer makes no key"
+        );
         assert!(build(2, &[]).is_none(), "end of input");
         assert!(
             build(2, &["a.age", "AGE-SECRET-KEY-PQ-1QQQ"]).is_none(),

@@ -6,11 +6,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use age::secrecy::{ExposeSecret, SecretString};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use cryptlift::backend::{DecKey, EncKey};
 use cryptlift::error::{Error, Result};
 use cryptlift::{inspect, keys, migrate, ops, txn, ui};
+
+/// Shorter new passphrases get a note.
+const SHORT_PASSPHRASE: usize = 12;
+/// What `inspect` shows of a header with very many, or very long, stanza types.
+const MAX_KINDS: usize = 16;
+const MAX_TAG: usize = 64;
 
 #[derive(Parser)]
 #[command(
@@ -37,6 +44,8 @@ enum Cmd {
         /// Identity file used to decrypt the new file again before publishing it
         #[arg(long = "check-identity", value_name = "FILE")]
         check_identity: Vec<PathBuf>,
+        #[command(flatten)]
+        unlock: UnlockArgs,
         /// Passphrase mode: scrypt work factor 18-22 (default 18, as Go age; each
         /// step doubles time and memory: 18 = 256 MiB, 22 = 4 GiB to decrypt)
         #[arg(long = "work-factor", value_name = "N", value_parser = clap::value_parser!(u8).range(18..=22))]
@@ -50,12 +59,16 @@ enum Cmd {
         output: Option<PathBuf>,
         #[command(flatten)]
         key: DecArgs,
+        #[command(flatten)]
+        unlock: UnlockArgs,
     },
     /// Decrypt to nowhere: prove the key works and the whole file authenticates
     Verify {
         file: PathBuf,
         #[command(flatten)]
         key: DecArgs,
+        #[command(flatten)]
+        unlock: UnlockArgs,
         /// Also require this SHA-256 of the decrypted content
         #[arg(long = "expect-sha256", value_name = "HEX")]
         expect_sha256: Option<String>,
@@ -67,9 +80,19 @@ enum Cmd {
         /// Identity file to create. Never overwritten.
         #[arg(short, long)]
         output: PathBuf,
+        /// Protect it with a passphrase, asked for on the terminal
+        #[arg(short, long, conflicts_with = "passphrase_file")]
+        passphrase: bool,
+        /// Protect it with the passphrase on the first line of this file
+        #[arg(long = "passphrase-file", value_name = "FILE")]
+        passphrase_file: Option<PathBuf>,
     },
     /// Print the public recipient(s) of an identity file
-    Recipient { identity: PathBuf },
+    Recipient {
+        identity: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
     /// Move one ccrypt .cpt file to a new .age file (the .cpt is kept)
     Migrate {
         /// The .cpt file
@@ -83,6 +106,8 @@ enum Cmd {
         /// (required with recipients)
         #[arg(long = "check-identity", value_name = "FILE")]
         check_identity: Vec<PathBuf>,
+        #[command(flatten)]
+        unlock: UnlockArgs,
         /// Passphrase mode: scrypt work factor 18-22 (default 18)
         #[arg(long = "work-factor", value_name = "N", value_parser = clap::value_parser!(u8).range(18..=22))]
         work_factor: Option<u8>,
@@ -122,6 +147,50 @@ struct EncArgs {
     /// File of recipients, one per line; repeatable
     #[arg(short = 'R', long = "recipients-file", value_name = "FILE")]
     recipients_file: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct UnlockArgs {
+    /// For identity files protected with a passphrase: read it from the first line of
+    /// this file (default: ask)
+    #[arg(long = "identity-passphrase-file", value_name = "FILE")]
+    identity_passphrase_file: Option<PathBuf>,
+}
+
+impl UnlockArgs {
+    /// Runs `load` with a way to get the passphrase of a protected identity file.
+    fn with<T>(&self, load: impl FnOnce(keys::Unlock) -> Result<T>) -> Result<T> {
+        let mut used = false;
+        let loaded = load(&mut |path| {
+            used = true;
+            match &self.identity_passphrase_file {
+                Some(f) => passphrase_file(f),
+                None => {
+                    ui::note(&format!("{} is protected", cryptlift::error::shown(path)));
+                    keys::secret_from_terminal(
+                        "Its passphrase: ",
+                        false,
+                        "--identity-passphrase-file",
+                    )
+                }
+            }
+        })?;
+        if self.identity_passphrase_file.is_some() && !used {
+            return Err(Error::Usage(
+                "--identity-passphrase-file was given, but no identity file here is protected with a passphrase"
+                    .into(),
+            ));
+        }
+        Ok(loaded)
+    }
+
+    fn identities(&self, files: &[PathBuf]) -> Result<DecKey> {
+        let ids = self.with(|unlock| keys::load_identities(files, unlock))?;
+        for w in &ids.warnings {
+            ui::warn(w);
+        }
+        Ok(DecKey::Identities(ids.list))
+    }
 }
 
 #[derive(Args)]
@@ -228,18 +297,42 @@ fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
 }
 
-fn dec_key(a: &DecArgs) -> Result<DecKey> {
+/// Reads a passphrase file, with a note when other users can read it too.
+fn passphrase_file(path: &Path) -> Result<SecretString> {
+    let p = keys::passphrase_from_file(path)?;
+    if let Some(w) = keys::loose_permissions(path) {
+        ui::warn(&w);
+    }
+    Ok(p)
+}
+
+/// The passphrase for something new.
+fn new_passphrase(file: Option<&Path>, prompt: &str) -> Result<SecretString> {
+    let p = match file {
+        Some(f) => passphrase_file(f)?,
+        None => keys::secret_from_terminal(prompt, true, "--passphrase-file")?,
+    };
+    if p.expose_secret().chars().count() < SHORT_PASSPHRASE {
+        ui::warn(
+            "this passphrase is short, and whoever gets the file can keep guessing. Several random words are better",
+        );
+    }
+    Ok(p)
+}
+
+fn dec_key(a: &DecArgs, unlock: &UnlockArgs) -> Result<DecKey> {
+    if a.passphrase || a.passphrase_file.is_some() {
+        // Says so if the option for identity files was given as well.
+        unlock.with(|_| Ok(()))?;
+    }
     if a.passphrase {
-        return Ok(DecKey::Passphrase(keys::passphrase_from_terminal(false)?));
+        let p = keys::secret_from_terminal("Passphrase: ", false, "--passphrase-file")?;
+        return Ok(DecKey::Passphrase(p));
     }
     if let Some(f) = &a.passphrase_file {
-        return Ok(DecKey::Passphrase(keys::passphrase_from_file(f)?));
+        return Ok(DecKey::Passphrase(passphrase_file(f)?));
     }
-    let ids = keys::load_identities(&a.identity)?;
-    for w in &ids.warnings {
-        ui::warn(w);
-    }
-    Ok(DecKey::Identities(ids.list))
+    unlock.identities(&a.identity)
 }
 
 fn key_label(k: &DecKey) -> &'static str {
@@ -254,6 +347,7 @@ fn key_label(k: &DecKey) -> &'static str {
 fn enc_key(
     key: &EncArgs,
     check_identity: &[PathBuf],
+    unlock: &UnlockArgs,
     work_factor: Option<u8>,
     prompt: &str,
 ) -> Result<(EncKey, Option<DecKey>, String)> {
@@ -264,10 +358,8 @@ fn enc_key(
                     .into(),
             ));
         }
-        let p = match &key.passphrase_file {
-            Some(f) => keys::passphrase_from_file(f)?,
-            None => keys::secret_from_terminal(prompt, true)?,
-        };
+        unlock.with(|_| Ok(()))?;
+        let p = new_passphrase(key.passphrase_file.as_deref(), prompt)?;
         let wf = work_factor.unwrap_or(cryptlift::backend::DEFAULT_WORK_FACTOR);
         return Ok((
             EncKey::Passphrase(p.clone(), wf),
@@ -283,13 +375,10 @@ fn enc_key(
     let rs = keys::load_recipients(&key.recipient, &key.recipients_file)?;
     let n = rs.len();
     let check = if check_identity.is_empty() {
+        unlock.with(|_| Ok(()))?;
         None
     } else {
-        let ids = keys::load_identities(check_identity)?;
-        for w in &ids.warnings {
-            ui::warn(w);
-        }
-        Some(DecKey::Identities(ids.list))
+        Some(unlock.identities(check_identity)?)
     };
     Ok((
         EncKey::Recipients(rs),
@@ -314,11 +403,13 @@ fn run(cmd: Cmd) -> Result<()> {
             output,
             key,
             check_identity,
+            unlock,
             work_factor,
         } => {
             let dest = output.unwrap_or_else(|| ops::default_encrypt_name(&file));
             txn::ensure_absent(&dest)?;
-            let (ek, check, label) = enc_key(&key, &check_identity, work_factor, "Passphrase: ")?;
+            let (ek, check, label) =
+                enc_key(&key, &check_identity, &unlock, work_factor, "Passphrase: ")?;
             let _guard = Cancellable::start();
             let r = ops::encrypt_file(&file, &dest, &ek, check.as_ref(), &cancelled)?;
             ui::title("ENCRYPT", "");
@@ -348,14 +439,19 @@ fn run(cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Decrypt { file, output, key } => {
+        Cmd::Decrypt {
+            file,
+            output,
+            key,
+            unlock,
+        } => {
             let dest = match output {
                 Some(o) => o,
                 None => ops::default_decrypt_name(&file)?,
             };
             txn::ensure_absent(&dest)?;
             inspect::precheck(&file)?;
-            let dk = dec_key(&key)?;
+            let dk = dec_key(&key, &unlock)?;
             let _guard = Cancellable::start();
             let s = ops::decrypt_file(&file, &dest, &dk, &cancelled)?;
             ui::title("DECRYPT", "");
@@ -373,6 +469,7 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Verify {
             file,
             key,
+            unlock,
             expect_sha256,
         } => {
             let expect = expect_sha256
@@ -380,7 +477,7 @@ fn run(cmd: Cmd) -> Result<()> {
                 .map(ops::parse_sha256)
                 .transpose()?;
             let h = inspect::precheck(&file)?;
-            let dk = dec_key(&key)?;
+            let dk = dec_key(&key, &unlock)?;
             let _guard = Cancellable::start();
             let s = ops::verify_file(&file, &dk, &cancelled)?;
             ui::title("VERIFY", "");
@@ -420,8 +517,22 @@ fn run(cmd: Cmd) -> Result<()> {
                     "binary"
                 },
             );
-            for (tag, n) in i.counts() {
-                ui::row("STANZA", &format!("{n} x {tag}"), inspect::describe(tag));
+            let kinds = i.counts();
+            for (tag, n) in kinds.iter().take(MAX_KINDS) {
+                let short: String = tag.chars().take(MAX_TAG).collect();
+                let more = if short.len() < tag.len() { "..." } else { "" };
+                ui::row(
+                    "STANZA",
+                    &format!("{n} x {short}{more}"),
+                    inspect::describe(tag),
+                );
+            }
+            if kinds.len() > MAX_KINDS {
+                ui::row(
+                    "",
+                    &format!("and {} more kinds", kinds.len() - MAX_KINDS),
+                    "",
+                );
             }
             match i.estimated_plaintext {
                 Some(n) => ui::row(
@@ -442,27 +553,44 @@ fn run(cmd: Cmd) -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Keygen { output } => {
+        Cmd::Keygen {
+            output,
+            passphrase,
+            passphrase_file,
+        } => {
             txn::ensure_absent(&output)?;
-            let public = ops::keygen(&output, &now())?;
+            let protect = if passphrase || passphrase_file.is_some() {
+                let prompt = "Passphrase for the new identity: ";
+                Some(new_passphrase(passphrase_file.as_deref(), prompt)?)
+            } else {
+                None
+            };
+            let public = ops::keygen(&output, &now(), protect.as_ref())?;
             ui::title("KEYGEN", "ML-KEM-768 + X25519");
             ui::row(
                 "IDENTITY",
                 &output.display().to_string(),
-                "secret: keep it, back it up",
+                if protect.is_some() {
+                    "protected with the passphrase: keep both, back it up"
+                } else {
+                    "secret: keep it, back it up"
+                },
             );
             ui::row("PUBLIC", &public, "share this one");
-            ui::warn(
-                "if this identity file is lost, files encrypted to it cannot be recovered by anyone",
-            );
-            #[cfg(windows)]
-            ui::warn(
-                "on Windows the file gets its folder's permissions: keep it in a folder only you can read",
-            );
+            ui::warn(if protect.is_some() {
+                "if this identity file or its passphrase is lost, files encrypted to it cannot be recovered by anyone"
+            } else {
+                "if this identity file is lost, files encrypted to it cannot be recovered by anyone"
+            });
+            if cfg!(windows) && protect.is_none() {
+                ui::warn(
+                    "on Windows the file gets its folder's permissions: keep it in a folder only you can read, or use --passphrase",
+                );
+            }
             Ok(())
         }
-        Cmd::Recipient { identity } => {
-            let (list, classic) = keys::recipients_of(&identity)?;
+        Cmd::Recipient { identity, unlock } => {
+            let (list, classic) = unlock.with(|u| keys::recipients_of(&identity, u))?;
             for r in &list {
                 anstream::println!("{r}");
             }
@@ -484,6 +612,7 @@ fn run(cmd: Cmd) -> Result<()> {
             output,
             key,
             check_identity,
+            unlock,
             work_factor,
             ccrypt_key_file,
             ccrypt,
@@ -514,11 +643,16 @@ fn run(cmd: Cmd) -> Result<()> {
                 ));
             }
             let legacy = match &ccrypt_key_file {
-                Some(f) => keys::passphrase_from_file(f)?,
-                None => keys::secret_from_terminal("Old ccrypt key: ", false)?,
+                Some(f) => passphrase_file(f)?,
+                None => keys::secret_from_terminal("Old ccrypt key: ", false, "--ccrypt-key-file")?,
             };
-            let (ek, check, label) =
-                enc_key(&key, &check_identity, work_factor, "New passphrase: ")?;
+            let (ek, check, label) = enc_key(
+                &key,
+                &check_identity,
+                &unlock,
+                work_factor,
+                "New passphrase: ",
+            )?;
             let check = check.expect("checked above: passphrase or --check-identity");
             let _guard = Cancellable::start();
             let r = migrate::migrate(&cc, &file, &dest, &legacy, &ek, &check, expect, &cancelled)?;

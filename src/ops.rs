@@ -4,6 +4,9 @@ use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use age::secrecy::SecretString;
+use sha2::{Digest as _, Sha256};
+
 use crate::backend::{self, Cancel, DecKey, EncKey, Summary};
 use crate::error::{Error, Result};
 use crate::keys;
@@ -142,13 +145,30 @@ pub fn verify_file(src: &Path, key: &DecKey, cancel: Cancel) -> Result<Summary> 
     .0)
 }
 
-/// Writes a new post-quantum identity file; returns its public recipient.
-pub fn keygen(dest: &Path, now_rfc3339: &str) -> Result<String> {
+/// Writes a new post-quantum identity file, protected when a passphrase is given;
+/// returns its public recipient.
+pub fn keygen(dest: &Path, now_rfc3339: &str, protect: Option<&SecretString>) -> Result<String> {
     let (text, public) = keys::new_identity_file(now_rfc3339);
     let mut out = Output::create(dest)?;
-    out.file()
-        .write_all(text.as_bytes())
-        .map_err(|e| Error::io("write the identity file", e))?;
+    let mut write = |bytes: &[u8]| {
+        out.file()
+            .write_all(bytes)
+            .map_err(|e| Error::io("write the identity file", e))
+    };
+    match protect {
+        None => write(text.as_bytes())?,
+        Some(p) => {
+            write(&keys::protect_identity(&text, p)?)?;
+            // A key that cannot be opened again would cost every file encrypted to it.
+            let expected = Summary {
+                bytes: text.len() as u64,
+                sha256: Sha256::digest(text.as_bytes()).into(),
+            };
+            self_check(&mut out, &DecKey::Passphrase(p.clone()), expected, &|| {
+                false
+            })?;
+        }
+    }
     out.commit()?;
     Ok(public)
 }
@@ -170,7 +190,6 @@ pub fn parse_sha256(s: &str) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use age::secrecy::SecretString;
     use std::fs;
 
     fn never() -> bool {
@@ -299,13 +318,14 @@ mod tests {
     fn keygen_refuses_to_overwrite_and_key_works() {
         let dir = tempfile::tempdir().unwrap();
         let k = dir.path().join("id.agekey");
-        let public = keygen(&k, "2026-12-14T00:00:00Z").unwrap();
+        let public = keygen(&k, "2026-12-14T00:00:00Z", None).unwrap();
         let before = fs::read(&k).unwrap();
-        assert!(keygen(&k, "x").is_err());
+        assert!(keygen(&k, "x", None).is_err());
         assert_eq!(fs::read(&k).unwrap(), before);
-        let ids = keys::load_identities(std::slice::from_ref(&k)).unwrap();
+        let never = &mut |_: &Path| -> Result<SecretString> { panic!("no passphrase needed") };
+        let ids = keys::load_identities(std::slice::from_ref(&k), never).unwrap();
         assert_eq!(ids.pq, 1);
-        let (rs, classic) = keys::recipients_of(&k).unwrap();
+        let (rs, classic) = keys::recipients_of(&k, never).unwrap();
         assert_eq!((rs, classic), (vec![public], 0));
     }
 

@@ -5,14 +5,16 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use age::pq;
 use age::secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
-use crate::error::{Error, Result};
+use crate::backend::{self, DecKey, EncKey};
+use crate::error::{Error, Result, shown};
+use crate::inspect::{self, Kind};
 
 /// Identity and recipient files are small; anything bigger is a mistake.
 const KEY_FILE_LIMIT: u64 = 1 << 20;
@@ -28,7 +30,8 @@ fn refuse_recipient(line: &str) -> String {
     if l.starts_with("age-secret-key-") {
         "this is a SECRET key, not a recipient. Never share it. A recipient (public key) starts with age1pq1".into()
     } else if l.starts_with("age1tag") {
-        "a hardware-tag recipient (age1tag...). CryptLift 0.1 does not support plugin or tag recipients".into()
+        "a hardware-tag recipient (age1tag...). CryptLift does not support plugin or tag recipients"
+            .into()
     } else if l.starts_with("age1") && !l.starts_with(PQ_RECIPIENT_PREFIX) {
         // Bech32 data never contains '1', so a classic key cannot start with age1pq1.
         "a classic X25519 recipient (age1...). CryptLift encrypts only to post-quantum recipients (age1pq1...). \
@@ -108,7 +111,7 @@ pub fn load_recipients(
     Ok(out)
 }
 
-fn read_small_text(path: &Path, limit: u64) -> Result<Zeroizing<String>> {
+fn read_small(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
     let f = File::open(path).map_err(|e| Error::io_path("open", path, e))?;
     let mut buf = Zeroizing::new(Vec::new());
     f.take(limit + 1)
@@ -121,12 +124,82 @@ fn read_small_text(path: &Path, limit: u64) -> Result<Zeroizing<String>> {
             limit
         )));
     }
-    decode_text(&buf).ok_or_else(|| {
+    Ok(buf)
+}
+
+fn read_small_text(path: &Path, limit: u64) -> Result<Zeroizing<String>> {
+    text_of(path, &read_small(path, limit)?)
+}
+
+fn text_of(path: &Path, bytes: &[u8]) -> Result<Zeroizing<String>> {
+    decode_text(bytes).ok_or_else(|| {
         Error::Usage(format!(
             "{} is not UTF-8 text or UTF-16 with a byte-order mark; save it as UTF-8",
             path.display()
         ))
     })
+}
+
+/// Gives the passphrase of a protected identity file.
+pub type Unlock<'a> = &'a mut dyn FnMut(&Path) -> Result<SecretString>;
+
+fn is_encrypted(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"age-encryption.org/")
+        || bytes.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
+}
+
+/// The text of an identity file. One protected with a passphrase (`cryptlift keygen
+/// --passphrase`, or `age -p`) is decrypted in memory only. The second value says
+/// whether it was protected.
+fn read_identity_file(path: &Path, unlock: Unlock) -> Result<(Zeroizing<String>, bool)> {
+    let bytes = read_small(path, KEY_FILE_LIMIT)?;
+    if is_encrypted(&bytes) {
+        return Ok((decrypt_identity_file(path, &bytes, unlock)?, true));
+    }
+    let text = text_of(path, &bytes)?;
+    // Armor that PowerShell saved as UTF-16 is only visible now.
+    if is_encrypted(text.as_bytes()) {
+        return Ok((decrypt_identity_file(path, text.as_bytes(), unlock)?, true));
+    }
+    Ok((text, false))
+}
+
+fn decrypt_identity_file(path: &Path, bytes: &[u8], unlock: Unlock) -> Result<Zeroizing<String>> {
+    let within = |e: Error| match e {
+        Error::Decrypt(why) => Error::Decrypt(format!("identity file {}: {why}", shown(path))),
+        other => other,
+    };
+    let header = inspect::scan(bytes).map_err(within)?;
+    if !header
+        .tags
+        .iter()
+        .any(|t| inspect::kind_of(t) == Kind::Passphrase)
+    {
+        return Err(Error::Usage(format!(
+            "{} is encrypted to a key. An identity file can only be protected with a passphrase",
+            path.display()
+        )));
+    }
+    let key = DecKey::Passphrase(unlock(path)?);
+    // The content is smaller than the file, so this never moves in memory, which would
+    // leave a copy behind.
+    let mut content = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    backend::decrypt(&key, Cursor::new(bytes), &mut *content, &|| false).map_err(within)?;
+    let text = text_of(path, &content)?;
+    if is_encrypted(text.as_bytes()) {
+        return Err(Error::Usage(format!(
+            "{} is encrypted twice",
+            path.display()
+        )));
+    }
+    Ok(text)
+}
+
+/// Encrypts an identity file's text with a passphrase, in the way `age -p` does.
+pub fn protect_identity(text: &str, passphrase: &SecretString) -> Result<Vec<u8>> {
+    let key = EncKey::Passphrase(passphrase.clone(), backend::DEFAULT_WORK_FACTOR);
+    let (_, bytes) = backend::encrypt(&key, text.as_bytes(), Vec::new(), &|| false)?;
+    Ok(bytes)
 }
 
 /// Decodes a key file, removing a byte-order mark. Windows PowerShell 5.1 writes
@@ -171,7 +244,8 @@ pub struct Identities {
 }
 
 /// Loads identity files in age's format (age-keygen / cryptlift keygen output).
-pub fn load_identities(files: &[std::path::PathBuf]) -> Result<Identities> {
+/// `unlock` is asked for the passphrase of each file that is protected with one.
+pub fn load_identities(files: &[std::path::PathBuf], unlock: Unlock) -> Result<Identities> {
     let mut ids = Identities {
         list: Vec::new(),
         pq: 0,
@@ -179,15 +253,7 @@ pub fn load_identities(files: &[std::path::PathBuf]) -> Result<Identities> {
         warnings: Vec::new(),
     };
     for f in files {
-        let text = read_small_text(f, KEY_FILE_LIMIT)?;
-        if text.starts_with("age-encryption.org/")
-            || text.starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
-        {
-            return Err(Error::Usage(format!(
-                "{} is itself an encrypted age file. CryptLift 0.1 cannot use passphrase-protected identity files",
-                f.display()
-            )));
-        }
+        let (text, protected) = read_identity_file(f, unlock)?;
         for line in text.lines() {
             let t = line.trim();
             if t.starts_with(PQ_IDENTITY_PREFIX) {
@@ -196,7 +262,7 @@ pub fn load_identities(files: &[std::path::PathBuf]) -> Result<Identities> {
                 ids.classic += 1;
             } else if t.starts_with("AGE-PLUGIN-") {
                 return Err(Error::Usage(format!(
-                    "{} holds a plugin identity. CryptLift 0.1 does not run age plugins",
+                    "{} holds a plugin identity. CryptLift does not run age plugins",
                     f.display()
                 )));
             }
@@ -213,15 +279,16 @@ pub fn load_identities(files: &[std::path::PathBuf]) -> Result<Identities> {
             )));
         }
         ids.list.extend(list);
-        if let Some(w) = loose_permissions(f) {
+        if !protected && let Some(w) = loose_permissions(f) {
             ids.warnings.push(w);
         }
     }
     Ok(ids)
 }
 
+/// A note when other users can read a file that holds a secret.
 #[cfg(unix)]
-fn loose_permissions(path: &Path) -> Option<String> {
+pub fn loose_permissions(path: &Path) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path).ok()?.permissions().mode();
     (mode & 0o077 != 0).then(|| {
@@ -235,14 +302,14 @@ fn loose_permissions(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn loose_permissions(_path: &Path) -> Option<String> {
+pub fn loose_permissions(_path: &Path) -> Option<String> {
     None
 }
 
 /// Public recipients for the post-quantum identities in an identity file,
 /// plus how many classic identities were skipped.
-pub fn recipients_of(path: &Path) -> Result<(Vec<String>, usize)> {
-    let text = read_small_text(path, KEY_FILE_LIMIT)?;
+pub fn recipients_of(path: &Path, unlock: Unlock) -> Result<(Vec<String>, usize)> {
+    let (text, _) = read_identity_file(path, unlock)?;
     let mut out = Vec::new();
     let mut classic = 0;
     for (i, line) in text.lines().enumerate() {
@@ -299,24 +366,24 @@ pub fn passphrase_from_file(path: &Path) -> Result<SecretString> {
     Ok(SecretString::from(first.to_owned()))
 }
 
-/// Asks for a passphrase on the terminal (never echoed). With `confirm`, asks twice.
-pub fn passphrase_from_terminal(confirm: bool) -> Result<SecretString> {
-    secret_from_terminal("Passphrase: ", confirm)
-}
-
-/// Asks for a secret on the terminal with a given prompt (never echoed).
-pub fn secret_from_terminal(prompt: &str, confirm: bool) -> Result<SecretString> {
+/// Asks for a secret on the terminal (never echoed). With `confirm`, asks twice.
+/// `option` is what to use instead when there is no terminal.
+pub fn secret_from_terminal(prompt: &str, confirm: bool, option: &str) -> Result<SecretString> {
     // rpassword reads the console itself (CONIN$ / /dev/tty), not stdin, so without
     // this check a script with no one at the keyboard would wait forever.
     if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        return Err(Error::Usage(
-            "no terminal to ask for a passphrase (standard input is redirected); use --passphrase-file FILE".into(),
-        ));
+        return Err(Error::Usage(format!(
+            "no terminal to ask for a passphrase (standard input is redirected); use {option} FILE"
+        )));
     }
-    let first = Zeroizing::new(
-        rpassword::prompt_password(prompt)
-            .map_err(|e| Error::io("read the passphrase from the terminal (use --passphrase-file when no terminal is attached)", e))?,
-    );
+    let first = Zeroizing::new(rpassword::prompt_password(prompt).map_err(|e| {
+        Error::io(
+            format!(
+                "read the passphrase from the terminal (use {option} when no terminal is attached)"
+            ),
+            e,
+        )
+    })?);
     if first.is_empty() {
         return Err(Error::Usage("empty passphrase".into()));
     }
@@ -359,6 +426,50 @@ mod tests {
         assert!(e.contains("SECRET"), "{e}");
         let e = parse_recipient("age1pq1notvalid").unwrap_err();
         assert!(e.contains("not a valid"), "{e}");
+    }
+
+    #[test]
+    fn protected_identities_open_with_their_passphrase_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pass = || SecretString::from("synthetic words".to_owned());
+        let (text, public) = new_identity_file("x");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let binary = protect_identity(&text, &pass()).unwrap();
+        assert!(!String::from_utf8_lossy(&binary).contains(PQ_IDENTITY_PREFIX));
+        let mut armored = Vec::new();
+        let mut w =
+            age::armor::ArmoredWriter::wrap_output(&mut armored, age::armor::Format::AsciiArmor)
+                .unwrap();
+        std::io::Write::write_all(&mut w, &binary).unwrap();
+        w.finish().unwrap();
+        let armored = String::from_utf8(armored).unwrap();
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(armored.encode_utf16().flat_map(u16::to_le_bytes));
+
+        for (name, bytes) in [("a", &binary[..]), ("b", armored.as_bytes()), ("c", &utf16)] {
+            let path = write(name, bytes);
+            let ids = load_identities(std::slice::from_ref(&path), &mut |_| Ok(pass())).unwrap();
+            assert_eq!((ids.pq, ids.list.len()), (1, 1), "{name}");
+            let (list, _) = recipients_of(&path, &mut |_| Ok(pass())).unwrap();
+            assert_eq!(list, [public.as_str()], "{name}");
+            let wrong = &mut |_: &Path| Ok(SecretString::from("no".to_owned()));
+            let e = recipients_of(&path, wrong).unwrap_err();
+            assert_eq!(e.exit_code(), crate::error::EXIT_DECRYPT, "{e}");
+        }
+
+        let twice = protect_identity(&armored, &pass()).unwrap();
+        let e = recipients_of(&write("d", &twice), &mut |_| Ok(pass())).unwrap_err();
+        assert!(e.to_string().contains("twice"), "{e}");
+
+        let to_key = EncKey::Recipients(vec![parse_recipient(&public).unwrap()]);
+        let (_, bytes) = backend::encrypt(&to_key, text.as_bytes(), Vec::new(), &|| false).unwrap();
+        let never = &mut |_: &Path| -> Result<SecretString> { panic!("asked for nothing") };
+        let e = recipients_of(&write("e", &bytes), never).unwrap_err();
+        assert!(e.to_string().contains("only be protected"), "{e}");
     }
 
     #[test]
