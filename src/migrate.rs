@@ -24,9 +24,9 @@ use std::process::{Command, Stdio};
 use age::secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
-use crate::backend::{self, Cancel, DecKey, EncKey, Summary};
+use crate::backend::{self, DecKey, EncKey, Summary};
 use crate::error::{Error, Result};
-use crate::ops;
+use crate::ops::{self, Step, Watch};
 use crate::txn::{self, Output};
 
 /// The ccrypt release CryptLift was tested with.
@@ -114,7 +114,7 @@ pub fn migrate(
     key: &EncKey,
     check: &DecKey,
     expect: Option<[u8; 32]>,
-    cancel: Cancel,
+    watch: Watch,
 ) -> Result<MigrateReport> {
     if cfg!(windows) {
         return Err(Error::Usage(
@@ -164,15 +164,16 @@ pub fn migrate(
     let stdout = child.stdout.take().expect("piped stdout");
     let streamed = {
         let w = BufWriter::with_capacity(256 * 1024, out.file());
-        backend::encrypt(key, BufReader::with_capacity(256 * 1024, stdout), w, cancel).and_then(
-            |(sum, w)| {
-                w.into_inner()
-                    .map_err(|e| Error::io("write the new file", e.into_error()))?
-                    .flush()
-                    .map_err(|e| Error::io("write the new file", e))?;
-                Ok(sum)
-            },
-        )
+        backend::encrypt(key, BufReader::with_capacity(256 * 1024, stdout), w, &|n| {
+            watch(Step::Encrypt, n)
+        })
+        .and_then(|(sum, w)| {
+            w.into_inner()
+                .map_err(|e| Error::io("write the new file", e.into_error()))?
+                .flush()
+                .map_err(|e| Error::io("write the new file", e))?;
+            Ok(sum)
+        })
     };
     let plaintext = match streamed {
         Ok(s) => s,
@@ -206,7 +207,7 @@ pub fn migrate(
         .metadata()
         .map_err(|e| Error::io("read the size of the new file", e))?
         .len();
-    ops::self_check(&mut out, check, plaintext, cancel)?;
+    ops::self_check(&mut out, check, plaintext, watch)?;
     let expected_matched = match expect {
         Some(h) if h != plaintext.sha256 => {
             return Err(Error::Decrypt(format!(

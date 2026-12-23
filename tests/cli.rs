@@ -90,7 +90,7 @@ fn full_cycle_with_keys() {
 }
 
 #[test]
-fn passphrase_cycle_and_wrong_passphrase_exit_2() {
+fn passphrase_cycle_and_wrong_passphrase_exit_1() {
     let (_t, d) = setup();
     let o = cl(
         &d,
@@ -110,9 +110,9 @@ fn passphrase_cycle_and_wrong_passphrase_exit_2() {
             "out.txt",
         ],
     );
-    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(!d.join("out.txt").exists());
-    // Key file on a passphrase file: clear message, exit 2.
+    // Key file on a passphrase file: clear message, exit 1.
     let o = cl(
         &d,
         &[
@@ -124,7 +124,7 @@ fn passphrase_cycle_and_wrong_passphrase_exit_2() {
             "out.txt",
         ],
     );
-    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(o.status.code(), Some(1));
     assert!(text(&o).contains("passphrase"));
     assert!(leftovers(&d).is_empty());
 }
@@ -149,7 +149,7 @@ fn verify_expect_sha256() {
             good,
         ],
     );
-    assert_eq!(o.status.code(), Some(2), "a wrong expected hash must fail");
+    assert_eq!(o.status.code(), Some(1), "a wrong expected hash must fail");
     // The real hash, taken from verify's own output.
     let o = cl(&d, &["verify", "data.txt.age", "-i", "id.agekey"]);
     let t = text(&o);
@@ -173,15 +173,15 @@ fn existing_output_is_refused_and_untouched() {
     let (_t, d) = setup();
     fs::write(d.join("data.txt.age"), "precious").unwrap();
     let o = cl(&d, &["encrypt", "data.txt", "-R", "rec.txt"]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     assert!(text(&o).contains("never overwrites"));
     assert_eq!(fs::read(d.join("data.txt.age")).unwrap(), b"precious");
     let o = cl(&d, &["keygen", "-o", "id.agekey"]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
 }
 
 #[test]
-fn damaged_files_exit_2_and_leave_nothing() {
+fn damaged_files_exit_1_and_leave_nothing() {
     let (_t, d) = setup();
     let big: Vec<u8> = (0..200_000u32).map(|i| (i % 249) as u8).collect();
     fs::write(d.join("big.bin"), &big).unwrap();
@@ -217,10 +217,10 @@ fn damaged_files_exit_2_and_leave_nothing() {
         fs::write(d.join(&f), bytes).unwrap();
         let out = format!("{name}.out");
         let o = cl(&d, &["decrypt", &f, "-i", "id.agekey", "-o", &out]);
-        assert_eq!(o.status.code(), Some(2), "{name}: {}", text(&o));
+        assert_eq!(o.status.code(), Some(1), "{name}: {}", text(&o));
         assert!(!d.join(&out).exists(), "{name}: plaintext published");
         let o = cl(&d, &["verify", &f, "-i", "id.agekey"]);
-        assert_eq!(o.status.code(), Some(2), "{name} verify");
+        assert_eq!(o.status.code(), Some(1), "{name} verify");
     }
     assert!(leftovers(&d).is_empty(), "{:?}", leftovers(&d));
 }
@@ -242,7 +242,7 @@ fn hostile_header_is_refused_quickly() {
         vec!["inspect", "hostile.age"],
     ] {
         let o = cl(&d, &cmd);
-        assert_eq!(o.status.code(), Some(2), "{cmd:?}: {}", text(&o));
+        assert_eq!(o.status.code(), Some(1), "{cmd:?}: {}", text(&o));
         assert!(text(&o).contains("larger than"), "{}", text(&o));
     }
     // Without the guard, age 0.13.0 needed 44 s for a 2 MiB header like this.
@@ -263,7 +263,7 @@ fn not_age_files() {
     ] {
         fs::write(d.join(name), body).unwrap();
         let o = cl(&d, &["inspect", name]);
-        assert_eq!(o.status.code(), Some(2), "{name}");
+        assert_eq!(o.status.code(), Some(1), "{name}");
     }
 }
 
@@ -276,11 +276,11 @@ fn key_policy_messages() {
     )
     .unwrap();
     let o = cl(&d, &["encrypt", "data.txt", "-R", "classic.txt"]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     assert!(text(&o).contains("classic X25519"), "{}", text(&o));
     // Secret key given as a recipient.
     let o = cl(&d, &["encrypt", "data.txt", "-R", "id.agekey"]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     assert!(text(&o).contains("SECRET"), "{}", text(&o));
     // Passphrase and recipients together.
     let o = cl(
@@ -294,7 +294,7 @@ fn key_policy_messages() {
             "pass.txt",
         ],
     );
-    assert_eq!(o.status.code(), Some(1), "usage errors are exit 1");
+    assert_eq!(o.status.code(), Some(2), "usage errors are exit 1");
     // Work factor only with a passphrase, and in range.
     let o = cl(
         &d,
@@ -307,7 +307,7 @@ fn key_policy_messages() {
             "20",
         ],
     );
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     let o = cl(
         &d,
         &[
@@ -319,7 +319,7 @@ fn key_policy_messages() {
             "23",
         ],
     );
-    assert_eq!(o.status.code(), Some(1), "out of range");
+    assert_eq!(o.status.code(), Some(2), "out of range");
     assert!(!d.join("data.txt.age").exists());
 }
 
@@ -327,7 +327,7 @@ fn key_policy_messages() {
 fn passphrase_without_terminal_fails_cleanly() {
     let (_t, d) = setup();
     let o = cl(&d, &["encrypt", "data.txt", "--passphrase"]);
-    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
     assert!(!d.join("data.txt.age").exists());
 }
 
@@ -406,7 +406,7 @@ fn demo_runs_and_leaves_nothing() {
 fn no_command_without_a_terminal_prints_help() {
     let (_t, d) = setup();
     let o = cl(&d, &[]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     assert!(text(&o).contains("Usage"), "{}", text(&o));
 }
 
@@ -417,11 +417,11 @@ fn exit_codes_for_usage_help_and_bad_input() {
     assert_eq!(cl(&d, &["--version"]).status.code(), Some(0));
     assert_eq!(
         cl(&d, &["encrypt", "data.txt", "--bogus"]).status.code(),
-        Some(1)
+        Some(2)
     );
     assert_eq!(
         cl(&d, &["decrypt", "x.age"]).status.code(),
-        Some(1),
+        Some(2),
         "no key given"
     );
     assert!(
@@ -440,7 +440,7 @@ fn exit_codes_for_usage_help_and_bad_input() {
             &format!("{}a", "€".repeat(21)),
         ],
     );
-    assert_eq!(o.status.code(), Some(1), "no panic: {}", text(&o));
+    assert_eq!(o.status.code(), Some(2), "no panic: {}", text(&o));
     let o = cl(
         &d,
         &[
@@ -452,7 +452,7 @@ fn exit_codes_for_usage_help_and_bad_input() {
             "x",
         ],
     );
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     assert!(
         !text(&o).contains("QQQSECRETVALUE"),
         "secret echoed: {}",
@@ -472,7 +472,7 @@ fn utf16_passphrase_file_without_mark_is_refused() {
         &d,
         &["encrypt", "data.txt", "--passphrase-file", "pw16.txt"],
     );
-    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
     assert!(!d.join("data.txt.age").exists());
 }
 
@@ -515,7 +515,7 @@ fn header_of_minimal_stanzas_is_handled_quickly() {
     for f in ["short.age", "short.armored.age"] {
         let start = Instant::now();
         let o = cl(&d, &["verify", f, "-i", "id.agekey"]);
-        assert_eq!(o.status.code(), Some(2), "{f}: {}", text(&o));
+        assert_eq!(o.status.code(), Some(1), "{f}: {}", text(&o));
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "{f}: {:?}",
@@ -538,7 +538,7 @@ fn a_hostile_header_cannot_write_to_the_terminal() {
         let file = format!("age-encryption.org/v1\n-> {stanza}\n{mac}");
         fs::write(d.join("evil.age"), file).unwrap();
         let o = cl(&d, &["inspect", "evil.age"]);
-        assert_eq!(o.status.code(), Some(2), "{stanza:?}: {}", text(&o));
+        assert_eq!(o.status.code(), Some(1), "{stanza:?}: {}", text(&o));
         assert!(!text(&o).contains(['\u{1b}', '\u{202e}']), "{stanza:?}");
     }
 }
@@ -613,7 +613,7 @@ fn protected_identity_full_cycle() {
 
     // No passphrase, the wrong one, and one that nothing needs.
     let o = cl(&d, &["verify", "data.txt.age", "-i", "safe.agekey"]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     assert!(
         text(&o).contains("use --identity-passphrase-file"),
         "{}",
@@ -625,7 +625,7 @@ fn protected_identity_full_cycle() {
         &d,
         &[&["verify", "data.txt.age", "-i", "safe.agekey"], &wrong[..]].concat(),
     );
-    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(
         text(&o).contains("identity file safe.agekey: wrong passphrase"),
         "{}",
@@ -645,7 +645,7 @@ fn protected_identity_full_cycle() {
         &["verify", "data.txt.age", "--passphrase-file", "pass.txt"][..],
     ] {
         let o = with(args);
-        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
         assert!(
             text(&o).contains("no identity file here is protected"),
             "{}",

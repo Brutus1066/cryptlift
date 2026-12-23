@@ -4,12 +4,14 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
-/// Exit codes. Kept small and stable so scripts can rely on them.
+/// Exit codes, the same as in the other Kindware tools: 1 is an answer about the file,
+/// 2 means there is no answer.
 pub const EXIT_OK: i32 = 0;
-/// Usage problems, refused actions (existing destination, weak policy), I/O errors.
-pub const EXIT_ERROR: i32 = 1;
-/// The file could not be opened with the given key, or failed authentication.
-pub const EXIT_DECRYPT: i32 = 2;
+/// The file could not be opened with the given key, failed authentication or is not
+/// what was expected.
+pub const EXIT_DECRYPT: i32 = 1;
+/// Not done: usage problems, refused actions (existing destination, weak policy), I/O errors.
+pub const EXIT_ERROR: i32 = 2;
 /// Ctrl-C: the partial output was removed.
 pub const EXIT_CANCELLED: i32 = 130;
 

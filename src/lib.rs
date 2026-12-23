@@ -5,6 +5,7 @@
 //! publishing only after success, a self-check, and bounded header parsing.
 
 pub mod backend;
+pub mod batch;
 pub mod error;
 pub mod inspect;
 pub mod keys;

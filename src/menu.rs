@@ -6,17 +6,28 @@
 //! for here: the command prompts for them itself, without echo.
 
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 use anstream::{print, println};
 use cryptlift::ui::{self, DIM, LABEL, LIME};
 
-const ITEMS: [(&str, &str); 6] = [
-    ("Encrypt a file", "passphrase or post-quantum recipients"),
-    ("Decrypt a file", "recover authenticated content"),
-    ("Generate PQ identity", "ML-KEM-768 + X25519"),
-    ("Migrate legacy ccrypt", "keeps the original .cpt untouched"),
-    ("Verify / inspect", "full authentication or header only"),
-    ("Doctor", "backend and platform capabilities"),
+const ITEMS: [(&str, &str); 7] = [
+    (
+        "Encrypt",
+        "a file or a folder, with a passphrase or for recipients",
+    ),
+    ("Decrypt", "recover authenticated content"),
+    ("Make a key", "post-quantum identity, ML-KEM-768 + X25519"),
+    (
+        "Verify or inspect",
+        "prove files open, or see which use classic keys",
+    ),
+    (
+        "Change keys",
+        "same content, new key or passphrase; keeps the old file",
+    ),
+    ("Move from ccrypt", "keeps the original .cpt untouched"),
+    ("Doctor", "what works here, and unfinished files"),
 ];
 
 /// Asks one question; `None` at end of input.
@@ -32,20 +43,42 @@ fn ask_terminal(prompt: &str) -> Option<String> {
     }
 }
 
-/// A typed or dragged-in path: surrounding quotes are removed, `~/` is expanded,
-/// and a leading `-` cannot be mistaken for an option.
-fn clean_path(raw: &str, home: Option<&str>) -> String {
+/// A typed or dragged-in path. Terminals write a dropped file in their own way: in
+/// quotes, as `& 'C:\\My Files\\a.txt'` (PowerShell) or with `\\ ` for a space (macOS and
+/// Linux). `~/` is expanded, and a leading `-` cannot be mistaken for an option.
+fn clean_path(raw: &str, home: Option<&Path>) -> String {
     let mut s = raw.trim();
+    s = s.strip_prefix("& ").unwrap_or(s).trim_start();
+    let mut quoted = false;
     for q in ['"', '\''] {
         if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
             s = &s[1..s.len() - 1];
+            quoted = true;
         }
     }
-    match (s.strip_prefix("~/"), home) {
-        (Some(rest), Some(h)) => format!("{h}/{rest}"),
-        _ if s.starts_with('-') => format!("./{s}"),
-        _ => s.to_string(),
+    let plain = if cfg!(windows) || quoted || Path::new(s).exists() {
+        s.to_string()
+    } else {
+        unescape(s)
+    };
+    match (plain.strip_prefix("~/"), home) {
+        (Some(rest), Some(h)) => h.join(rest).to_string_lossy().into_owned(),
+        _ if plain.starts_with('-') => format!("./{plain}"),
+        _ => plain,
     }
+}
+
+/// `My\ Files` as a shell reads it.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// A path the user must give; `None` when left empty or refused.
@@ -62,16 +95,47 @@ fn optional_path(ask: &mut Ask, prompt: &str) -> Option<Option<String>> {
         ui::warn("that is a secret key itself; give the name of the file that holds it");
         return None;
     }
-    let home = std::env::var("HOME").ok();
+    let home = std::env::home_dir();
     let p = clean_path(&raw, home.as_deref());
     Some((!p.is_empty()).then_some(p))
 }
 
-/// The key a new file is encrypted to.
-fn encryption_key(ask: &mut Ask, args: &mut Vec<String>, must_check: bool) -> Option<()> {
+/// Files or a folder to work on. Says whether it is a folder.
+fn target(ask: &mut Ask, prompt: &str, args: &mut Vec<String>) -> Option<bool> {
+    let file = path(ask, prompt)?;
+    let is_folder = Path::new(&file).is_dir();
+    args.push(file);
+    if is_folder {
+        args.push("--recursive".into());
+    }
+    Some(is_folder)
+}
+
+/// Where the result goes. A folder of files gets a folder of results.
+fn result(ask: &mut Ask, is_folder: bool, default: &str, args: &mut Vec<String>) {
+    let (prompt, option) = if is_folder {
+        (
+            "folder for the new files (Enter: beside the old ones) >".into(),
+            "--out-dir",
+        )
+    } else {
+        (format!("output (Enter for {default}) >"), "--output")
+    };
+    if let Some(o) = path(ask, &prompt) {
+        args.push(format!("{option}={o}"));
+    }
+}
+
+/// The key a new file is encrypted to. `passphrase` is the option that asks for one.
+fn encryption_key(
+    ask: &mut Ask,
+    args: &mut Vec<String>,
+    must_check: bool,
+    passphrase: &str,
+) -> Option<()> {
     let kind = ask("protect with [1] passphrase or [2] recipients >")?;
     match kind.as_str() {
-        "1" => args.push("--passphrase".into()),
+        "1" => args.push(passphrase.into()),
         "2" => {
             let r = path(ask, "recipient (age1pq1...) or recipients file >")?;
             if r.starts_with("age1") {
@@ -108,55 +172,65 @@ fn arguments(choice: usize, ask: &mut Ask) -> Option<Vec<String>> {
     let mut args: Vec<String> = vec!["cryptlift".into()];
     match choice {
         1 => {
-            let file = path(ask, "file to encrypt >")?;
-            args.extend(["encrypt".into(), file]);
-            encryption_key(ask, &mut args, false)?;
-            if let Some(o) = path(ask, "output (Enter for FILE.age) >") {
-                args.push(format!("--output={o}"));
-            }
+            args.push("encrypt".into());
+            let is_folder = target(ask, "file or folder to encrypt >", &mut args)?;
+            encryption_key(ask, &mut args, false, "--passphrase")?;
+            result(ask, is_folder, "FILE.age", &mut args);
         }
         2 => {
-            let file = path(ask, "file to decrypt >")?;
-            args.extend(["decrypt".into(), file]);
+            args.push("decrypt".into());
+            let is_folder = target(ask, "file or folder to decrypt >", &mut args)?;
             decryption_key(ask, &mut args)?;
-            if let Some(o) = path(ask, "output (Enter to drop .age from the name) >") {
-                args.push(format!("--output={o}"));
-            }
+            result(ask, is_folder, "the name without .age", &mut args);
         }
         3 => {
             let out = path(ask, "new identity file (Enter for identity.agekey) >")
                 .unwrap_or_else(|| "identity.agekey".into());
             args.extend(["keygen".into(), format!("--output={out}")]);
-            match ask("protect it with a passphrase? [y/N] >")?.as_str() {
-                "y" | "Y" | "yes" => args.push("--passphrase".into()),
-                "" | "n" | "N" | "no" => {}
+            match ask("protect it with a passphrase? [Y/n] >")?.as_str() {
+                "" | "y" | "Y" | "yes" => args.push("--passphrase".into()),
+                "n" | "N" | "no" => {}
                 _ => return None,
             }
         }
         4 => {
-            let file = path(ask, "ccrypt file (.cpt) >")?;
-            args.extend(["migrate".into(), file]);
-            encryption_key(ask, &mut args, true)?;
-            if let Some(h) = ask("SHA-256 of the original content (Enter if unknown) >")
-                && !h.is_empty()
-            {
-                args.push(format!("--expect-sha256={h}"));
-            }
-        }
-        5 => {
             let what = ask("[1] verify with a key or [2] inspect the header >")?;
             let cmd = match what.as_str() {
                 "1" => "verify",
                 "2" => "inspect",
                 _ => return None,
             };
-            let file = path(ask, "age file >")?;
-            args.extend([cmd.into(), file]);
+            args.push(cmd.into());
+            target(ask, "age file or folder >", &mut args)?;
             if cmd == "verify" {
                 decryption_key(ask, &mut args)?;
             }
         }
-        6 => args.push("doctor".into()),
+        5 => {
+            args.push("rekey".into());
+            let is_folder = target(ask, "age file or folder >", &mut args)?;
+            println!("  {DIM}First the key that opens it now, then the new one.{DIM:#}");
+            decryption_key(ask, &mut args)?;
+            encryption_key(ask, &mut args, false, "--new-passphrase")?;
+            let (prompt, option) = if is_folder {
+                ("folder for the new files >", "--out-dir")
+            } else {
+                ("name of the new file >", "--output")
+            };
+            args.push(format!("{option}={}", path(ask, prompt)?));
+        }
+        6 => {
+            args.push("migrate".into());
+            let is_folder = target(ask, "ccrypt file (.cpt) or folder >", &mut args)?;
+            encryption_key(ask, &mut args, true, "--passphrase")?;
+            if !is_folder
+                && let Some(h) = ask("SHA-256 of the original content (Enter if unknown) >")
+                && !h.is_empty()
+            {
+                args.push(format!("--expect-sha256={h}"));
+            }
+        }
+        7 => args.push("doctor".into()),
         _ => return None,
     }
     Some(args)
@@ -168,7 +242,7 @@ fn list() {
         println!("      {DIM}{note}{DIM:#}");
     }
     ui::rule();
-    println!("  {LIME}[1-6]{LIME:#} select   {LIME}[d]{LIME:#} demo   {LIME}[q]{LIME:#} quit");
+    println!("  {LIME}[1-7]{LIME:#} select   {LIME}[d]{LIME:#} demo   {LIME}[q]{LIME:#} quit");
     println!();
 }
 
@@ -184,7 +258,7 @@ pub fn run(run: impl Fn(Vec<String>)) {
             "q" => break,
             "d" => run(vec!["cryptlift".into(), "demo".into()]),
             other => match other.parse::<usize>() {
-                Ok(4) if cfg!(windows) => ui::warn(
+                Ok(6) if cfg!(windows) => ui::warn(
                     "ccrypt migration is not supported on Windows in this version; run it on Linux or macOS",
                 ),
                 Ok(n) if (1..=ITEMS.len()).contains(&n) => match arguments(n, &mut ask_terminal) {
@@ -211,18 +285,27 @@ mod tests {
 
     #[test]
     fn every_path_through_the_menu_parses_as_a_command() {
-        let cases: [(usize, &[&str]); 11] = [
+        let t = tempfile::tempdir().unwrap();
+        let folder = t.path().to_str().unwrap();
+        let cases: [(usize, &[&str]); 18] = [
             (1, &["a.txt", "1", ""]),
             (1, &["a.txt", "2", "rec.txt", "id.agekey", "out.age"]),
             (1, &["-odd name", "2", "age1pq1abc", "", ""]),
+            (1, &[folder, "1", "sealed"]),
             (2, &["a.age", "id.agekey", ""]),
             (2, &["a.age", "", "-out"]),
+            (2, &[folder, "id.agekey", ""]),
             (3, &["", ""]),
-            (3, &["my.agekey", "y"]),
-            (4, &["a.cpt", "1", ""]),
-            (4, &["a.cpt", "2", "rec.txt", "id.agekey", "a"]),
-            (5, &["1", "a.age", ""]),
-            (5, &["2", "a.age"]),
+            (3, &["my.agekey", "n"]),
+            (4, &["1", "a.age", ""]),
+            (4, &["2", "a.age"]),
+            (4, &["2", folder]),
+            (5, &["a.age", "", "1", "b.age"]),
+            (5, &["a.age", "id.agekey", "2", "rec.txt", "", "b.age"]),
+            (5, &[folder, "id.agekey", "1", "new"]),
+            (6, &["a.cpt", "1", ""]),
+            (6, &["a.cpt", "2", "rec.txt", "id.agekey", "a"]),
+            (6, &[folder, "1"]),
         ];
         for (choice, answers) in cases {
             let args = build(choice, answers).unwrap_or_else(|| panic!("{choice} {answers:?}"));
@@ -230,7 +313,12 @@ mod tests {
                 panic!("{args:?}: {e}");
             }
         }
-        assert!(build(6, &[]).is_some());
+        assert!(build(7, &[]).is_some());
+        assert!(
+            build(1, &[folder, "1", ""])
+                .unwrap()
+                .contains(&"--recursive".to_string())
+        );
     }
 
     #[test]
@@ -238,10 +326,14 @@ mod tests {
         assert!(build(1, &[""]).is_none(), "no file");
         assert!(build(1, &["a", "3"]).is_none(), "unknown key type");
         assert!(
-            build(4, &["a.cpt", "2", "rec.txt", ""]).is_none(),
+            build(6, &["a.cpt", "2", "rec.txt", ""]).is_none(),
             "migration needs a check identity"
         );
-        assert!(build(5, &["9"]).is_none());
+        assert!(build(4, &["9"]).is_none());
+        assert!(
+            build(5, &["a.age", "", "1", ""]).is_none(),
+            "the old file is kept, so the new one needs a name"
+        );
         assert!(
             build(3, &["", "maybe"]).is_none(),
             "an unclear answer makes no key"
@@ -266,7 +358,16 @@ mod tests {
             "C:\\My Files\\a.txt"
         );
         assert_eq!(clean_path("'/tmp/a b' ", None), "/tmp/a b");
-        assert_eq!(clean_path("~/a", Some("/home/u")), "/home/u/a");
+        assert_eq!(
+            clean_path("& 'C:\\My Files\\a.txt'", None),
+            "C:\\My Files\\a.txt"
+        );
+        let home = Path::new("/home/u");
+        assert_eq!(
+            Path::new(&clean_path("~/a", Some(home))),
+            Path::new("/home/u/a")
+        );
+        assert_eq!(unescape("/tmp/a\\ b\\(1\\).txt"), "/tmp/a b(1).txt");
         assert_eq!(clean_path("-x", None), "./-x");
         assert_eq!(clean_path("'", None), "'");
     }

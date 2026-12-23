@@ -16,7 +16,7 @@ pub fn run(now: &str) -> Result<()> {
     let identity = d.join("identity.agekey");
     let source = d.join("report.txt");
     let sealed = d.join("report.txt.age");
-    let never = || false;
+    let never = |_: ops::Step, _: u64| false;
 
     let public = ops::keygen(&identity, now, None)?;
     let data = SAMPLE.repeat(2000);
@@ -64,6 +64,23 @@ pub fn run(now: &str) -> Result<()> {
         "VERIFY",
         "authentication passed",
         &format!("sha256 {}", s.hex()),
+    );
+
+    let new_identity = d.join("new.agekey");
+    let new_public = ops::keygen(&new_identity, now, None)?;
+    let new_ek = EncKey::Recipients(vec![
+        keys::parse_recipient(&new_public).map_err(Error::Usage)?,
+    ]);
+    let new_dk = DecKey::Identities(keys::load_identities(&[new_identity], no_passphrase)?.list);
+    let moved = d.join("new.age");
+    let m = ops::rekey_file(&sealed, &moved, &dk, &new_ek, Some(&new_dk), &never)?;
+    if m.plaintext != s || ops::verify_file(&moved, &dk, &never).is_ok() {
+        return Err(Error::Refused("demo: the key was not changed".into()));
+    }
+    ui::row(
+        "REKEY",
+        "same content, new key",
+        "the old key does not open the new file; the old file is kept",
     );
 
     let again = ops::encrypt_file(&source, &sealed, &ek, None, &never);

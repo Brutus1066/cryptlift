@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.0 - 2026-12-23
+
+- **Exit codes changed**, to the ones the other Kindware tools use: `1` now means that a
+  file could not be opened, failed authentication or is not what was expected, and `2` that
+  something was not done (wrong usage, refused, read or write error). They were the other
+  way round. Check scripts that look for `1` or `2`.
+- `rekey`: gives age files new recipients or a new passphrase. The old file is
+  authenticated to its end, the plaintext only passes through memory, the new file is
+  checked like any other, and the old one is kept.
+- `encrypt`, `decrypt`, `verify`, `inspect`, `rekey` and `migrate` take many files, folders
+  with `--recursive`, and wildcards in PowerShell and cmd. `--out-dir` puts the results in
+  another folder with the same subfolders. A bad file does not stop the others, and a second
+  run does only what is missing.
+- `inspect` on a folder shows which files still use classic keys; `--require-pq` turns that
+  into an exit code.
+- `encrypt -` reads standard input. `decrypt -o -` writes to standard output, but only after
+  the whole file has authenticated.
+- `--json` for `verify` and `inspect`, and a progress line for large files.
+- Fixed: `inspect`, `verify` and `decrypt` waited forever when they were given a named pipe.
+- The menu knows folders and `rekey`, suggests a passphrase for new keys, and understands
+  files dragged into PowerShell, macOS and Linux terminals.
+- The installer script works on macOS.
+
 ## 0.2.0 - 2026-12-21
 
 - Identity files can be protected with a passphrase: `keygen --passphrase` (or

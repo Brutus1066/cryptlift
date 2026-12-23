@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the newest cryptlift for Linux, so that it runs from any terminal.
+# Installs the newest cryptlift for Linux or macOS, so that it runs from any terminal.
 #   curl -fsSL https://raw.githubusercontent.com/Brutus1066/cryptlift/main/install.sh | sh
 # It goes to ~/.local/bin, or to the folder in CRYPTLIFT_DIR. Run it again to update.
 set -eu
@@ -9,7 +9,11 @@ dir=${CRYPTLIFT_DIR:-$HOME/.local/bin}
 
 fail() { echo "error: $*" >&2; exit 1; }
 
-[ "$(uname -s)" = Linux ] || fail "this installer is for Linux. Elsewhere: cargo install cryptlift --locked"
+case $(uname -s) in
+  Linux) system=linux ;;
+  Darwin) system=macos ;;
+  *) fail "this installer is for Linux and macOS. Elsewhere: cargo install cryptlift --locked" ;;
+esac
 case $(uname -m) in
   x86_64 | amd64) arch=x64 ;;
   aarch64 | arm64) arch=arm64 ;;
@@ -28,7 +32,7 @@ fi
 tag=${latest##*/}
 case $tag in v[0-9]*) ;; *) fail "could not find the newest release" ;; esac
 
-file="cryptlift-$tag-linux-$arch.tar.gz"
+file="cryptlift-$tag-$system-$arch.tar.gz"
 base="https://github.com/$repo/releases/download/$tag"
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
@@ -48,7 +52,7 @@ fi
 
 tar xzf "$temp/$file" -C "$temp"
 mkdir -p "$dir"
-install -m 755 "$temp/cryptlift-$tag-linux-$arch/cryptlift" "$dir/cryptlift"
+install -m 755 "$temp/cryptlift-$tag-$system-$arch/cryptlift" "$dir/cryptlift"
 
 echo "Installed $("$dir/cryptlift" --version) in $dir"
 case ":$PATH:" in

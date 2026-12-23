@@ -378,7 +378,69 @@ fn classic_keys_decrypt_but_are_never_encrypted_to() {
     let o = cl(&[&"encrypt", &src, &"-R", &rec, &"-o", &refused])
         .output()
         .unwrap();
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("classic X25519"));
     assert!(!refused.exists());
+}
+
+/// The way out of classic keys, with files and keys that Go age made.
+#[test]
+fn a_folder_of_classic_files_is_found_and_moved_to_post_quantum() {
+    let Some(ad) = tool_dir("CRYPTLIFT_AGE_DIR") else {
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let at = |n: &str| t.path().join(n);
+    for (name, kind) in [("old", "-pq=false"), ("new", "-pq")] {
+        let id = at(&format!("{name}.key"));
+        run(Command::new(exe(&ad, "age-keygen"))
+            .arg(kind)
+            .arg("-o")
+            .arg(&id));
+        run(Command::new(exe(&ad, "age-keygen"))
+            .arg("-y")
+            .arg("-o")
+            .arg(at(&format!("{name}.rec")))
+            .arg(&id));
+    }
+    fs::create_dir_all(at("in/sub")).unwrap();
+    for (path, content) in [("in/a.age", "first"), ("in/sub/b.age", "second")] {
+        fs::write(at("plain"), content).unwrap();
+        run(Command::new(exe(&ad, "age"))
+            .arg("-R")
+            .arg(at("old.rec"))
+            .arg("-o")
+            .arg(at(path))
+            .arg(at("plain")));
+    }
+    let pq_only = |folder: &str| {
+        cl(&[&"inspect", &at(folder), &"--recursive", &"--require-pq"])
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    assert_eq!(pq_only("in"), Some(1));
+    run(&mut cl(&[
+        &"rekey",
+        &at("in"),
+        &"--recursive",
+        &"-i",
+        &at("old.key"),
+        &"-R",
+        &at("new.rec"),
+        &"--check-identity",
+        &at("new.key"),
+        &"--out-dir",
+        &at("out"),
+    ]));
+    assert_eq!(pq_only("out"), Some(0));
+    for (path, content) in [("out/a.age", "first"), ("out/sub/b.age", "second")] {
+        let back = run(Command::new(exe(&ad, "age"))
+            .arg("-d")
+            .arg("-i")
+            .arg(at("new.key"))
+            .arg(at(path)));
+        assert_eq!(back.stdout, content.as_bytes(), "{path}");
+    }
 }

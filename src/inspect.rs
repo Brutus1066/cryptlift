@@ -9,11 +9,11 @@
 //! refused before age sees them.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::txn;
 
 /// Largest header CryptLift accepts. Measured (age 0.13.0, release build): age's
 /// header parse time grows with the square of the header size: 64 KiB took 43 ms,
@@ -182,6 +182,40 @@ impl Inspection {
         m
     }
 
+    /// What opens the file, in a word or two. As claimed by the header.
+    pub fn protection(&self) -> &'static str {
+        let has = |k: Kind| self.header.tags.iter().any(|t| kind_of(t) == k);
+        if self.all_post_quantum() {
+            "post-quantum"
+        } else if has(Kind::Passphrase) {
+            "passphrase"
+        } else if has(Kind::Classic) {
+            "classic key"
+        } else if has(Kind::Ssh) {
+            "SSH key"
+        } else if has(Kind::HardwareTag { pq: false }) {
+            "hardware key"
+        } else {
+            "unknown"
+        }
+    }
+
+    /// Whether `rekey` can move it: CryptLift opens classic age keys, not SSH or hardware keys.
+    pub fn can_be_moved(&self) -> bool {
+        self.header.tags.iter().any(|t| kind_of(t) == Kind::Classic)
+    }
+
+    /// False when a quantum computer could one day open the file, or when that is not
+    /// known. A passphrase file holds no public-key exchange to break.
+    pub fn is_quantum_safe(&self) -> bool {
+        self.all_post_quantum()
+            || self
+                .header
+                .tags
+                .iter()
+                .all(|t| matches!(kind_of(t), Kind::Passphrase | Kind::Grease))
+    }
+
     /// True when every real recipient is post-quantum (grease ignored).
     pub fn all_post_quantum(&self) -> bool {
         let real: Vec<_> = self
@@ -217,11 +251,8 @@ pub fn plaintext_len(file_len: u64, header_len: u64) -> Option<u64> {
 }
 
 pub fn inspect(path: &Path) -> Result<Inspection> {
-    let f = File::open(path).map_err(|e| Error::io_path("open", path, e))?;
-    let file_len = f
-        .metadata()
-        .map_err(|e| Error::io_path("read the details of", path, e))?
-        .len();
+    let (f, stamp) = txn::open_source(path)?;
+    let file_len = stamp.len;
     let header = scan(BufReader::new(f))?;
     let estimated_plaintext = if header.armored {
         None
@@ -237,7 +268,7 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
 
 /// Guard used before decrypting a file: bounded scan, result discarded.
 pub fn precheck(path: &Path) -> Result<Header> {
-    let f = File::open(path).map_err(|e| Error::io_path("open", path, e))?;
+    let (f, _) = txn::open_source(path)?;
     scan(BufReader::new(f))
 }
 
@@ -246,7 +277,7 @@ mod tests {
     use super::*;
     use crate::backend::{EncKey, encrypt};
 
-    fn never() -> bool {
+    fn never(_: u64) -> bool {
         false
     }
 

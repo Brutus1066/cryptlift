@@ -184,7 +184,7 @@ fn decrypt_identity_file(path: &Path, bytes: &[u8], unlock: Unlock) -> Result<Ze
     // The content is smaller than the file, so this never moves in memory, which would
     // leave a copy behind.
     let mut content = Zeroizing::new(Vec::with_capacity(bytes.len()));
-    backend::decrypt(&key, Cursor::new(bytes), &mut *content, &|| false).map_err(within)?;
+    backend::decrypt(&key, Cursor::new(bytes), &mut *content, &|_| false).map_err(within)?;
     let text = text_of(path, &content)?;
     if is_encrypted(text.as_bytes()) {
         return Err(Error::Usage(format!(
@@ -198,7 +198,7 @@ fn decrypt_identity_file(path: &Path, bytes: &[u8], unlock: Unlock) -> Result<Ze
 /// Encrypts an identity file's text with a passphrase, in the way `age -p` does.
 pub fn protect_identity(text: &str, passphrase: &SecretString) -> Result<Vec<u8>> {
     let key = EncKey::Passphrase(passphrase.clone(), backend::DEFAULT_WORK_FACTOR);
-    let (_, bytes) = backend::encrypt(&key, text.as_bytes(), Vec::new(), &|| false)?;
+    let (_, bytes) = backend::encrypt(&key, text.as_bytes(), Vec::new(), &|_| false)?;
     Ok(bytes)
 }
 
@@ -466,7 +466,8 @@ mod tests {
         assert!(e.to_string().contains("twice"), "{e}");
 
         let to_key = EncKey::Recipients(vec![parse_recipient(&public).unwrap()]);
-        let (_, bytes) = backend::encrypt(&to_key, text.as_bytes(), Vec::new(), &|| false).unwrap();
+        let (_, bytes) =
+            backend::encrypt(&to_key, text.as_bytes(), Vec::new(), &|_| false).unwrap();
         let never = &mut |_: &Path| -> Result<SecretString> { panic!("asked for nothing") };
         let e = recipients_of(&write("e", &bytes), never).unwrap_err();
         assert!(e.to_string().contains("only be protected"), "{e}");

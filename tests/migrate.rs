@@ -49,7 +49,7 @@ fn windows_refuses() {
             "p",
         ],
     );
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     assert!(
         text(&o).contains("not supported on Windows"),
         "{}",
@@ -231,7 +231,7 @@ mod unix {
     }
 
     #[test]
-    fn wrong_key_exit_2_nothing_written() {
+    fn wrong_key_exit_1_nothing_written() {
         let Some(l) = lab() else { return };
         make_cpt(&l.cc, &l.d, "w", b"secret", "the right key");
         let o = cl(
@@ -247,7 +247,7 @@ mod unix {
                 &cc_arg(&l),
             ],
         );
-        assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
         assert!(text(&o).contains("does not match"), "{}", text(&o));
         assert!(!l.d.join("w.age").exists());
         assert!(
@@ -256,6 +256,39 @@ mod unix {
                 .flatten()
                 .all(|e| !e.file_name().to_string_lossy().starts_with(".cryptlift-"))
         );
+    }
+
+    #[test]
+    fn a_folder_of_cpt_files_with_one_that_has_another_key() {
+        let Some(l) = lab() else { return };
+        fs::create_dir_all(l.d.join("in/sub")).unwrap();
+        let key = "legacy synthetic key";
+        make_cpt(&l.cc, &l.d.join("in"), "a", b"first", key);
+        make_cpt(&l.cc, &l.d.join("in/sub"), "b", b"second", key);
+        make_cpt(&l.cc, &l.d.join("in"), "other", b"third", "another key");
+        fs::write(l.d.join("other.key"), "another key\n").unwrap();
+        let cc = cc_arg(&l);
+        let migrate = |key_file: &str| {
+            let line = "migrate in --recursive --out-dir out -R rec.txt --check-identity id.agekey";
+            let mut args: Vec<&str> = line.split(' ').collect();
+            args.extend(["--ccrypt-key-file", key_file, "--ccrypt", &cc]);
+            cl(&l.d, &args)
+        };
+        let o = migrate("old.key");
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(text(&o).contains("1 not done") && text(&o).contains("UNKNOWN"));
+        assert!(!l.d.join("out/other.age").exists());
+        assert!(l.d.join("in/sub/b.cpt").exists(), "the originals stay");
+        // The second run does only the one that is left.
+        let o = migrate("other.key");
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        for (name, content) in [("a", "first"), ("sub/b", "second"), ("other", "third")] {
+            let from = format!("out/{name}.age");
+            let to = format!("{}.back", name.replace('/', "-"));
+            let o = cl(&l.d, &["decrypt", &from, "-i", "id.agekey", "-o", &to]);
+            assert!(o.status.success(), "{}", text(&o));
+            assert_eq!(fs::read_to_string(l.d.join(&to)).unwrap(), content);
+        }
     }
 
     #[test]
@@ -307,7 +340,7 @@ mod unix {
                     &sha256(&data),
                 ],
             );
-            assert_eq!(o.status.code(), Some(2), "{f}: {}", text(&o));
+            assert_eq!(o.status.code(), Some(1), "{f}: {}", text(&o));
             assert!(text(&o).contains("not the expected one"));
             assert!(!l.d.join(&out).exists());
         }
@@ -331,7 +364,7 @@ mod unix {
                 &cc_arg(&l),
             ],
         );
-        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(o.status.code(), Some(2));
         assert!(text(&o).contains("--check-identity"));
         // Existing destination.
         fs::write(l.d.join("r.age"), "keep").unwrap();
@@ -348,7 +381,7 @@ mod unix {
                 &cc_arg(&l),
             ],
         );
-        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(o.status.code(), Some(2));
         assert_eq!(fs::read(l.d.join("r.age")).unwrap(), b"keep");
         // Not ccrypt / missing.
         let o = cl(
@@ -366,7 +399,7 @@ mod unix {
                 "/nonexistent/ccrypt",
             ],
         );
-        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(o.status.code(), Some(2));
         let not_cc = l.d.join("not-ccrypt");
         fs::write(&not_cc, "#!/bin/sh\necho 'something else 2.0'\n").unwrap();
         fs::set_permissions(&not_cc, fs::Permissions::from_mode(0o755)).unwrap();
@@ -385,7 +418,7 @@ mod unix {
                 not_cc.to_str().unwrap(),
             ],
         );
-        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert_eq!(o.status.code(), Some(2), "{}", text(&o));
         assert!(!l.d.join("z.age").exists());
     }
 
@@ -485,7 +518,7 @@ mod unix {
                     f.to_str().unwrap(),
                 ],
             );
-            assert_eq!(o.status.code(), Some(1), "{body}: {}", text(&o));
+            assert_eq!(o.status.code(), Some(2), "{body}: {}", text(&o));
             assert!(text(&o).contains(code), "{}", text(&o));
             assert!(!d.join("x.age").exists(), "{body}");
             assert!(

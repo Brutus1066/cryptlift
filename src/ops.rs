@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use age::secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
 
-use crate::backend::{self, Cancel, DecKey, EncKey, Summary};
+use crate::backend::{self, DecKey, EncKey, Sealer, Summary};
 use crate::error::{Error, Result};
 use crate::keys;
 use crate::txn::{self, Output};
@@ -42,6 +42,36 @@ pub struct EncryptReport {
     pub self_checked: bool,
 }
 
+/// What a long operation is busy with, for a progress line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Encrypt,
+    Decrypt,
+    /// Reading back what was just written.
+    Check,
+}
+
+/// Called between buffers with the step and the plaintext bytes done in it; returning
+/// true stops the work with `Error::Cancelled`.
+pub type Watch<'a> = &'a dyn Fn(Step, u64) -> bool;
+
+const BUF: usize = 256 * 1024;
+
+fn buffered<T>(file: T) -> BufReader<T>
+where
+    T: io::Read,
+{
+    BufReader::with_capacity(BUF, file)
+}
+
+/// Writes out what a `BufWriter` still holds. Its `Drop` would hide an error.
+fn flush<W: Write>(w: BufWriter<W>) -> Result<()> {
+    w.into_inner()
+        .map_err(|e| Error::io("write the new file", e.into_error()))?
+        .flush()
+        .map_err(|e| Error::io("write the new file", e))
+}
+
 /// Encrypts `src` to a new file `dest`. With `check`, the new file is decrypted
 /// again (read back from the new file) and must give back exactly the same bytes before it is
 /// published.
@@ -50,38 +80,61 @@ pub fn encrypt_file(
     dest: &Path,
     key: &EncKey,
     check: Option<&DecKey>,
-    cancel: Cancel,
+    watch: Watch,
 ) -> Result<EncryptReport> {
     let (source, stamp) = txn::open_source(src)?;
     let mut out = Output::create(dest)?;
-    let plaintext = {
-        let w = BufWriter::with_capacity(256 * 1024, out.file());
-        let (sum, w) =
-            backend::encrypt(key, BufReader::with_capacity(256 * 1024, source), w, cancel)?;
-        w.into_inner()
-            .map_err(|e| Error::io("write the encrypted file", e.into_error()))?
-            .flush()
-            .map_err(|e| Error::io("write the encrypted file", e))?;
-        sum
-    };
+    let plaintext = seal(&mut out, key, buffered(source), watch)?;
     txn::check_unchanged(src, stamp, plaintext.bytes)?;
+    publish(out, plaintext, check, watch)
+}
+
+/// Encrypts a stream, such as standard input, to a new file `dest`. An empty stream is
+/// refused: it nearly always means that the program feeding it failed.
+pub fn encrypt_stream<R: io::Read>(
+    input: R,
+    dest: &Path,
+    key: &EncKey,
+    check: Option<&DecKey>,
+    watch: Watch,
+) -> Result<EncryptReport> {
+    let mut out = Output::create(dest)?;
+    let plaintext = seal(&mut out, key, input, watch)?;
+    if plaintext.bytes == 0 {
+        return Err(Error::Refused(
+            "nothing arrived on standard input; no file was made".into(),
+        ));
+    }
+    publish(out, plaintext, check, watch)
+}
+
+fn seal<R: io::Read>(out: &mut Output, key: &EncKey, input: R, watch: Watch) -> Result<Summary> {
+    let w = BufWriter::with_capacity(BUF, out.file());
+    let (sum, w) = backend::encrypt(key, input, w, &|n| watch(Step::Encrypt, n))?;
+    flush(w)?;
+    Ok(sum)
+}
+
+/// The last steps for every new encrypted file: check it, then give it its name.
+fn publish(
+    mut out: Output,
+    plaintext: Summary,
+    check: Option<&DecKey>,
+    watch: Watch,
+) -> Result<EncryptReport> {
     let ciphertext_len = out
         .file()
         .metadata()
         .map_err(|e| Error::io("read the size of the new file", e))?
         .len();
-    let self_checked = match check {
-        Some(dk) => {
-            self_check(&mut out, dk, plaintext, cancel)?;
-            true
-        }
-        None => false,
-    };
+    if let Some(dk) = check {
+        self_check(&mut out, dk, plaintext, watch)?;
+    }
     out.commit()?;
     Ok(EncryptReport {
         plaintext,
         ciphertext_len,
-        self_checked,
+        self_checked: check.is_some(),
     })
 }
 
@@ -91,19 +144,21 @@ pub(crate) fn self_check(
     out: &mut Output,
     dk: &DecKey,
     expected: Summary,
-    cancel: Cancel,
+    watch: Watch,
 ) -> Result<()> {
     let f = out.file();
     f.seek(SeekFrom::Start(0))
         .map_err(|e| Error::io("re-read the new file", e))?;
-    let again = backend::decrypt(dk, BufReader::new(&*f), io::sink(), cancel)
-        .map_err(|e| match e {
-            Error::Cancelled => Error::Cancelled,
-            other => Error::Refused(format!(
-                "self-check failed, nothing was published: the new file could not be opened again ({other})"
-            )),
-        })?
-        .0;
+    let again = backend::decrypt(dk, BufReader::new(&*f), io::sink(), &|n| {
+        watch(Step::Check, n)
+    })
+    .map_err(|e| match e {
+        Error::Cancelled => Error::Cancelled,
+        other => Error::Refused(format!(
+            "self-check failed, nothing was published: the new file could not be opened again ({other})"
+        )),
+    })?
+    .0;
     if again != expected {
         return Err(Error::Refused(
             "self-check failed, nothing was published: decrypting the new file did not give the same bytes".into(),
@@ -114,35 +169,73 @@ pub(crate) fn self_check(
 
 /// Decrypts `src` to a new file `dest`. The plaintext stays in a private temporary
 /// file until the whole stream, including the final chunk, has authenticated.
-pub fn decrypt_file(src: &Path, dest: &Path, key: &DecKey, cancel: Cancel) -> Result<Summary> {
+pub fn decrypt_file(src: &Path, dest: &Path, key: &DecKey, watch: Watch) -> Result<Summary> {
     let (source, stamp) = txn::open_source(src)?;
-    let src_len = stamp.len;
     let mut out = Output::create(dest)?;
-    let sum = {
-        let w = BufWriter::with_capacity(256 * 1024, out.file());
-        let (sum, w) =
-            backend::decrypt(key, BufReader::with_capacity(256 * 1024, source), w, cancel)?;
-        w.into_inner()
-            .map_err(|e| Error::io("write the decrypted file", e.into_error()))?
-            .flush()
-            .map_err(|e| Error::io("write the decrypted file", e))?;
-        sum
-    };
-    txn::check_unchanged(src, stamp, src_len)?;
+    let w = BufWriter::with_capacity(BUF, out.file());
+    let (sum, w) = backend::decrypt(key, buffered(source), w, &|n| watch(Step::Decrypt, n))?;
+    flush(w)?;
+    txn::check_unchanged(src, stamp, stamp.len)?;
     out.commit()?;
     Ok(sum)
 }
 
+/// Decrypts `src` into a stream, such as standard output. What is written there cannot be
+/// taken back, so the file is read twice: the first time to authenticate all of it, and
+/// only then to write it.
+pub fn decrypt_to<W: Write>(src: &Path, key: &DecKey, out: W, watch: Watch) -> Result<Summary> {
+    let (mut source, _) = txn::open_source(src)?;
+    let (first, _) = backend::decrypt(key, buffered(&source), io::sink(), &|n| {
+        watch(Step::Check, n)
+    })?;
+    source
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| Error::io_path("read again", src, e))?;
+    let (sum, mut out) =
+        backend::decrypt(key, buffered(&source), out, &|n| watch(Step::Decrypt, n))?;
+    out.flush().map_err(|e| Error::io("write the output", e))?;
+    if sum != first {
+        return Err(Error::Refused(format!(
+            "{} changed while it was being read; do not use what was written",
+            src.display()
+        )));
+    }
+    Ok(sum)
+}
+
+/// Encrypts the content of an age file to other keys or another passphrase, as a new file.
+/// The plaintext only passes through memory, and the old file is kept.
+pub fn rekey_file(
+    src: &Path,
+    dest: &Path,
+    old: &DecKey,
+    new: &EncKey,
+    check: Option<&DecKey>,
+    watch: Watch,
+) -> Result<EncryptReport> {
+    let (source, stamp) = txn::open_source(src)?;
+    let mut out = Output::create(dest)?;
+    let sealer = Sealer::new(new, BufWriter::with_capacity(BUF, out.file()))?;
+    let (read, sealer) =
+        backend::decrypt(old, buffered(source), sealer, &|n| watch(Step::Encrypt, n))?;
+    let (written, w) = sealer.finish()?;
+    flush(w)?;
+    txn::check_unchanged(src, stamp, stamp.len)?;
+    if written != read {
+        return Err(Error::Refused(
+            "not all of the content reached the new file; nothing was published".into(),
+        ));
+    }
+    publish(out, written, check, watch)
+}
+
 /// Decrypts to nowhere: proves the key works and every chunk authenticates.
-pub fn verify_file(src: &Path, key: &DecKey, cancel: Cancel) -> Result<Summary> {
+pub fn verify_file(src: &Path, key: &DecKey, watch: Watch) -> Result<Summary> {
     let (source, _) = txn::open_source(src)?;
-    Ok(backend::decrypt(
-        key,
-        BufReader::with_capacity(256 * 1024, source),
-        io::sink(),
-        cancel,
-    )?
-    .0)
+    let (sum, _) = backend::decrypt(key, buffered(source), io::sink(), &|n| {
+        watch(Step::Check, n)
+    })?;
+    Ok(sum)
 }
 
 /// Writes a new post-quantum identity file, protected when a passphrase is given;
@@ -164,9 +257,12 @@ pub fn keygen(dest: &Path, now_rfc3339: &str, protect: Option<&SecretString>) ->
                 bytes: text.len() as u64,
                 sha256: Sha256::digest(text.as_bytes()).into(),
             };
-            self_check(&mut out, &DecKey::Passphrase(p.clone()), expected, &|| {
-                false
-            })?;
+            self_check(
+                &mut out,
+                &DecKey::Passphrase(p.clone()),
+                expected,
+                &|_, _| false,
+            )?;
         }
     }
     out.commit()?;
@@ -192,7 +288,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn never() -> bool {
+    fn never(_: Step, _: u64) -> bool {
         false
     }
 
@@ -327,6 +423,95 @@ mod tests {
         assert_eq!(ids.pq, 1);
         let (rs, classic) = keys::recipients_of(&k, never).unwrap();
         assert_eq!((rs, classic), (vec![public], 0));
+    }
+
+    fn pair() -> (EncKey, DecKey) {
+        let id = age::pq::Identity::generate();
+        (
+            EncKey::Recipients(vec![id.to_public()]),
+            DecKey::Identities(vec![Box::new(id)]),
+        )
+    }
+
+    #[test]
+    fn rekey_changes_the_key_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(at("s"), &data).unwrap();
+        let (old_e, old_d) = pair();
+        let (new_e, new_d) = pair();
+        let first = encrypt_file(&at("s"), &at("old.age"), &old_e, None, &never).unwrap();
+        let before = fs::read(at("old.age")).unwrap();
+        let (from, to) = (at("old.age"), at("new.age"));
+        let r = rekey_file(&from, &to, &old_d, &new_e, Some(&new_d), &never).unwrap();
+        assert_eq!(r.plaintext, first.plaintext);
+        assert!(r.self_checked);
+        assert_eq!(fs::read(&from).unwrap(), before, "the old file is kept");
+        assert_eq!(verify_file(&to, &new_d, &never).unwrap(), first.plaintext);
+        assert!(
+            verify_file(&to, &old_d, &never).is_err(),
+            "the old key is out"
+        );
+
+        // A damaged last chunk, a wrong old key and a check key that does not fit.
+        let mut ct = before.clone();
+        *ct.last_mut().unwrap() ^= 1;
+        fs::write(at("bad.age"), &ct).unwrap();
+        for (src, old, check) in [
+            (at("bad.age"), &old_d, &new_d),
+            (at("old.age"), &new_d, &new_d),
+            (at("old.age"), &old_d, &old_d),
+        ] {
+            assert!(rekey_file(&src, &at("x"), old, &new_e, Some(check), &never).is_err());
+            assert!(!at("x").exists());
+        }
+        assert!(txn::leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_stream_gets_nothing_from_a_file_that_is_damaged_at_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        fs::write(at("s"), vec![7u8; 300_000]).unwrap();
+        let (e, d) = pair();
+        encrypt_file(&at("s"), &at("s.age"), &e, None, &never).unwrap();
+        let mut out = Vec::new();
+        decrypt_to(&at("s.age"), &d, &mut out, &never).unwrap();
+        assert_eq!(out, vec![7u8; 300_000]);
+
+        let mut ct = fs::read(at("s.age")).unwrap();
+        *ct.last_mut().unwrap() ^= 1;
+        fs::write(at("s.age"), &ct).unwrap();
+        let mut out = Vec::new();
+        assert!(decrypt_to(&at("s.age"), &d, &mut out, &never).is_err());
+        assert!(out.is_empty(), "{} bytes came out", out.len());
+    }
+
+    #[test]
+    fn an_empty_stream_makes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("x.age");
+        let (e, d) = pair();
+        assert!(encrypt_stream(io::empty(), &dest, &e, Some(&d), &never).is_err());
+        assert!(!dest.exists());
+        encrypt_stream(&b"dump"[..], &dest, &e, Some(&d), &never).unwrap();
+        assert_eq!(verify_file(&dest, &d, &never).unwrap().bytes, 4);
+    }
+
+    #[test]
+    fn stopping_in_any_step_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        fs::write(at("s"), vec![1u8; 300_000]).unwrap();
+        let (e, d) = pair();
+        for step in [Step::Encrypt, Step::Check] {
+            let stop = move |s: Step, done: u64| s == step && done > 0;
+            let r = encrypt_file(&at("s"), &at("s.age"), &e, Some(&d), &stop);
+            assert!(matches!(r, Err(Error::Cancelled)), "{step:?}");
+            assert!(!at("s.age").exists());
+            assert!(txn::leftovers(dir.path()).is_empty());
+        }
     }
 
     #[test]

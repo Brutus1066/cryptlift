@@ -10,6 +10,7 @@ use std::iter;
 use age::armor::ArmoredReader;
 use age::pq;
 use age::secrecy::SecretString;
+use age::stream::StreamWriter;
 use age::{DecryptError, Decryptor, Encryptor};
 use sha2::{Digest as _, Sha256};
 
@@ -51,8 +52,68 @@ impl Summary {
     }
 }
 
-/// Called between buffers; returning true stops the work with `Error::Cancelled`.
-pub type Cancel<'a> = &'a dyn Fn() -> bool;
+/// Called between buffers with the number of plaintext bytes done so far; returning
+/// true stops the work with `Error::Cancelled`.
+pub type Cancel<'a> = &'a dyn Fn(u64) -> bool;
+
+/// Encrypts what is written to it, and hashes it on the way through.
+pub struct Sealer<W: Write> {
+    inner: StreamWriter<W>,
+    hasher: Sha256,
+    total: u64,
+}
+
+impl<W: Write> Sealer<W> {
+    /// Writes the header to `output`.
+    pub fn new(key: &EncKey, output: W) -> Result<Self> {
+        let enc = match key {
+            EncKey::Passphrase(p, log_n) => {
+                let mut r = age::scrypt::Recipient::new(p.clone());
+                r.set_work_factor(*log_n);
+                Encryptor::with_recipients(iter::once(&r as &dyn age::Recipient))
+                    .map_err(|e| Error::Usage(format!("passphrase encryption failed: {e}")))?
+            }
+            EncKey::Recipients(rs) => Encryptor::with_recipients(
+                rs.iter().map(|r| r as &dyn age::Recipient),
+            )
+            .map_err(|e| Error::Usage(format!("these recipients cannot be used together: {e}")))?,
+        };
+        let inner = enc
+            .wrap_output(output)
+            .map_err(|e| Error::io("write the encrypted file", e))?;
+        Ok(Self {
+            inner,
+            hasher: Sha256::new(),
+            total: 0,
+        })
+    }
+
+    /// Writes the final chunk. Without it the file counts as cut short.
+    pub fn finish(self) -> Result<(Summary, W)> {
+        let out = self
+            .inner
+            .finish()
+            .map_err(|e| Error::io("finish the encrypted file", e))?;
+        let summary = Summary {
+            bytes: self.total,
+            sha256: self.hasher.finalize().into(),
+        };
+        Ok((summary, out))
+    }
+}
+
+impl<W: Write> Write for Sealer<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.total += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 /// Encrypts `input` into `output` as a binary age file. Returns the plaintext summary
 /// and the writer (finished, not yet flushed to disk by the caller).
@@ -62,49 +123,23 @@ pub fn encrypt<R: Read, W: Write>(
     output: W,
     cancel: Cancel,
 ) -> Result<(Summary, W)> {
-    let enc = match key {
-        EncKey::Passphrase(p, log_n) => {
-            let mut r = age::scrypt::Recipient::new(p.clone());
-            r.set_work_factor(*log_n);
-            Encryptor::with_recipients(iter::once(&r as &dyn age::Recipient))
-                .map_err(|e| Error::Usage(format!("passphrase encryption failed: {e}")))?
-        }
-        EncKey::Recipients(rs) => Encryptor::with_recipients(
-            rs.iter().map(|r| r as &dyn age::Recipient),
-        )
-        .map_err(|e| Error::Usage(format!("these recipients cannot be used together: {e}")))?,
-    };
-    let mut w = enc
-        .wrap_output(output)
-        .map_err(|e| Error::io("write the encrypted file", e))?;
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
+    let mut sealer = Sealer::new(key, output)?;
     let mut buf = zeroize::Zeroizing::new(vec![0u8; BUF]);
     loop {
-        if cancel() {
+        if cancel(sealer.total) {
             return Err(Error::Cancelled);
         }
         let n = match input.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(Error::io("read the source file", e)),
+            Err(e) => return Err(Error::io("read the source", e)),
         };
-        hasher.update(&buf[..n]);
-        total += n as u64;
-        w.write_all(&buf[..n])
+        sealer
+            .write_all(&buf[..n])
             .map_err(|e| Error::io("write the encrypted file", e))?;
     }
-    let out = w
-        .finish()
-        .map_err(|e| Error::io("finish the encrypted file", e))?;
-    Ok((
-        Summary {
-            bytes: total,
-            sha256: hasher.finalize().into(),
-        },
-        out,
-    ))
+    sealer.finish()
 }
 
 /// Hands age the whole header in a single `read_until` call.
@@ -192,7 +227,7 @@ pub fn decrypt<R: BufRead + Seek, W: Write>(
     let mut total = 0u64;
     let mut buf = zeroize::Zeroizing::new(vec![0u8; BUF]);
     loop {
-        if cancel() {
+        if cancel(total) {
             return Err(Error::Cancelled);
         }
         let n = match reader.read(&mut buf) {
@@ -205,7 +240,7 @@ pub fn decrypt<R: BufRead + Seek, W: Write>(
         total += n as u64;
         output
             .write_all(&buf[..n])
-            .map_err(|e| Error::io("write the decrypted output", e))?;
+            .map_err(|e| Error::io("write the output", e))?;
     }
     Ok((
         Summary {
@@ -270,7 +305,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn never() -> bool {
+    fn never(_: u64) -> bool {
         false
     }
 
@@ -440,7 +475,7 @@ mod tests {
     #[test]
     fn cancel_stops_with_cancelled() {
         let (rs, _) = pq_pair();
-        let e = encrypt(&EncKey::Recipients(rs), &b"x"[..], Vec::new(), &|| true).unwrap_err();
+        let e = encrypt(&EncKey::Recipients(rs), &b"x"[..], Vec::new(), &|_| true).unwrap_err();
         assert!(matches!(e, Error::Cancelled));
     }
 }
